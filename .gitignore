@@ -1,4 +1,5 @@
 .venv/
 .venv-debug/
+.venv-tame/
 __pycache__/
 *.py[cod]

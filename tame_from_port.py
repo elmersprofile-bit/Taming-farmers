@@ -210,6 +210,161 @@ class TameController:
         return f"reindeer at ({target['cx']:.0f}, {target['cy']:.0f}); in reach; tapping {self.spam_key}"
 
 
+class TameWorker(threading.Thread):
+    """Background receiver plus control loop used by the tkinter UI."""
+
+    def __init__(
+        self,
+        *,
+        port: int = DEFAULT_PORT,
+        delay: float = DEFAULT_DELAY,
+        deadzone: float = DEFAULT_DEADZONE,
+        q_interval: float = DEFAULT_Q_INTERVAL,
+        stale_seconds: float = DEFAULT_STALE_SECONDS,
+        spam_key: str = "q",
+        up: str = "w",
+        left: str = "a",
+        down: str = "s",
+        right: str = "d",
+        keyboard_factory: Any = None,
+    ) -> None:
+        super().__init__(daemon=True, name="tame-worker")
+        self.port = int(port)
+        self.delay = max(0.0, float(delay))
+        self.deadzone = float(deadzone)
+        self.q_interval = float(q_interval)
+        self.stale_seconds = float(stale_seconds)
+        self.spam_key = spam_key
+        self.up = up
+        self.left = left
+        self.down = down
+        self.right = right
+        self._keyboard_factory = keyboard_factory or KeyboardOutput
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.state: dict[str, Any] = {
+            "running": True,
+            "phase": "starting",
+            "status": "Starting...",
+            "boxes": 0,
+            "packet_age": None,
+            "keys": "",
+            "error": "",
+            "port": self.port,
+        }
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return dict(self.state)
+
+    def _set(self, **fields: Any) -> None:
+        with self.lock:
+            self.state.update(fields)
+
+    def run(self) -> None:
+        server: Any = None
+        keyboard: Any = None
+        listener: Any = None
+        try:
+            try:
+                server = reindeer_receiver.start_in_thread(self.port)
+            except OSError as exc:
+                self._set(
+                    running=False,
+                    phase="stopped",
+                    status="Stopped",
+                    error=(
+                        f"Could not listen on 127.0.0.1:{self.port}: {exc}. "
+                        "Close the other receiver or change the port."
+                    ),
+                )
+                return
+            try:
+                keyboard = self._keyboard_factory()
+            except RuntimeError as exc:
+                self._set(running=False, phase="stopped", status="Stopped", error=str(exc))
+                return
+            listener = start_stop_listener(self.stop_event)
+            controller = TameController(
+                keyboard,
+                deadzone=self.deadzone,
+                q_interval=self.q_interval,
+                stale_seconds=self.stale_seconds,
+                spam_key=self.spam_key,
+                up=self.up,
+                left=self.left,
+                down=self.down,
+                right=self.right,
+            )
+
+            deadline = time.monotonic() + self.delay
+            while not self.stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._set(
+                    running=True,
+                    phase="countdown",
+                    status=f"Starting in {remaining:.1f}s - click the Taming.io window",
+                    boxes=0,
+                    packet_age=None,
+                    keys="",
+                )
+                self.stop_event.wait(0.05)
+            if self.stop_event.is_set():
+                self._set(running=False, phase="stopped", status="Stopped", keys="")
+                return
+
+            self._set(running=True, phase="running", status="Running. Searching for a reindeer...")
+            while not self.stop_event.is_set():
+                packet = reindeer_receiver.latest()
+                now_wall = time.time()
+                status = controller.update(packet, now_wall, time.monotonic())
+                boxes = packet.get("boxes") if isinstance(packet, dict) else []
+                received_ms = _number(packet.get("received")) if isinstance(packet, dict) else None
+                age = max(0.0, now_wall - received_ms / 1000.0) if received_ms else None
+                held = keyboard.held if hasattr(keyboard, "held") else set()
+                self._set(
+                    running=True,
+                    phase="running",
+                    status=status,
+                    keys="".join(sorted(held)),
+                    boxes=len(boxes) if isinstance(boxes, list) else 0,
+                    packet_age=age,
+                )
+                self.stop_event.wait(0.02)
+            self._set(running=False, phase="stopped", status="Stopped", keys="")
+        except Exception as exc:
+            self._set(
+                running=False,
+                phase="stopped",
+                status="Stopped",
+                keys="",
+                error=f"Stopped by error: {exc}",
+            )
+        finally:
+            if keyboard is not None:
+                try:
+                    keyboard.release_all()
+                except Exception:
+                    pass
+            if listener is not None:
+                try:
+                    listener.stop()
+                except Exception:
+                    pass
+            if server is not None:
+                try:
+                    server.shutdown()
+                    server.server_close()
+                except Exception:
+                    pass
+            self._set(running=False, phase="stopped", keys="")
+
+
 def start_stop_listener(stop_event: threading.Event) -> Any:
     """Stop on F8. Returns the listener, or None if it cannot start."""
     try:

@@ -15,7 +15,10 @@ The Python bot uses only OpenCV, NumPy, mss, and pynput. It does not use neural 
 | --- | --- |
 | `tamingio-reindeer-head.user.js` | Tampermonkey userscript. Draws boxes over reindeer heads in the browser and sends head positions to a local port. F2 or a click on the badge turns boxes on or off. |
 | `reindeer_receiver.py` | Small local HTTP server on `127.0.0.1:8765`. Receives and stores the newest reindeer position JSON for Python scripts. |
-| `tame_from_port.py` | Python control script. Reads the newest reindeer position, walks toward it with WASD, and spams Q. F8 or Ctrl+C stops it. |
+| `tame_from_port.py` | Python control script and `TameWorker` background loop. Reads the newest reindeer position, walks toward it with WASD, and spams Q. F8 or Ctrl+C stops it. |
+| `tame_ui.py` | Tkinter control window for the helper: Start/Stop, live status, port status, and settings. |
+| `run_tame.bat` | Windows launcher for `tame_ui.py`. Creates `.venv-tame`, installs `pynput`, and opens the UI. |
+| `requirements-tame.txt` | Packages for the UI launcher (`pynput` only). |
 | `bot.py` | Python bot: capture, detection, tracker, state machine, input control, F8 stop key, debug preview, game overlay. |
 | `config.json` | User settings: capture area, FPS, colors, movement keys, tame key, timing, overlay. |
 | `run_bot.bat` | One-click Windows launcher. It creates a local `.venv`, installs packages, starts `bot.py`, and pauses on errors. |
@@ -86,9 +89,21 @@ packet = json.load(urllib.request.urlopen("http://127.0.0.1:8765/reindeer"))
 
 The receiver only listens on `127.0.0.1`, so other PCs on your network cannot connect to it.
 
+## UI launcher (run_tame.bat)
+
+Double-click `run_tame.bat` on Windows. The first run creates `.venv-tame` and installs `pynput`. Then the **Taming.io Reindeer Helper** window opens.
+
+1. Keep the Tampermonkey userscript on in Taming.io and boxes ON (F2).
+2. Check the settings in the window: Port `8765`, Start delay `3`, Q interval `0.12`, Deadzone `35`, Q key `q`.
+3. Press **Start**. During the countdown, click the Taming.io browser window so it receives the keys.
+4. The window shows `Tracking reindeer` with the box count, last update age, and held keys. It shows `Searching for a reindeer...` when no fresh target is found.
+5. Press **Stop (F8)** in the window or **F8** on the keyboard to stop. All keys are released. **Close** exits the window and stops the helper.
+
+The window also shows the local port state: `listening on 127.0.0.1` while running, or `not running` when stopped. If the port is busy or `pynput` is missing, a message box shows the error. The UI starts its own receiver, so do not run `reindeer_receiver.py` or `tame_from_port.py` at the same time.
+
 ## Auto-walk and Q spam script
 
-`tame_from_port.py` uses the positions from the local port to control Taming.io from outside the browser.
+`tame_from_port.py` uses the positions from the local port to control Taming.io from outside the browser. The terminal version still works if you prefer it over the UI.
 
 1. Keep the Tampermonkey userscript on in Taming.io.
 2. Stop any separate `reindeer_receiver.py` window, because the control script starts its own receiver on port 8765.
@@ -227,6 +242,11 @@ The nearest valid target to the reference point wins, with a small bonus for mor
 - Releases all keys on lost or stale targets, disabled boxes, F8, Ctrl+C, or errors.
 - Starts with a countdown to focus the browser, and prints short status lines when the chosen keys change.
 
+### UI and Windows launcher
+- Added `TameWorker` to `tame_from_port.py`: a background thread that owns the receiver, countdown, controller, F8 listener, and key release, and shares a small status snapshot.
+- Added `tame_ui.py`: a tkinter window with Start, Stop, Close, live status, port state, and editable port, delay, Q interval, deadzone, and Q key fields.
+- Added `run_tame.bat`, `requirements-tame.txt`, and `.venv-tame/` to `.gitignore`. The launcher creates a small local environment with `pynput` and opens the UI.
+
 ### Documentation
 - Added this `delog.md`.
 
@@ -241,9 +261,13 @@ The nearest valid target to the reference point wins, with a small bonus for mor
 - Userscript port test passes with a fake `GM_xmlhttpRequest`: it posts JSON to `http://127.0.0.1:8765/reindeer` with the correct box centers, sends an empty list after F2 turns boxes off, and shows `OK` or `OFFLINE` in the badge.
 - Receiver test passes with a live local server: health check, POST, GET latest, invalid JSON and 404 responses, bad box skip, and data cleanup.
 - `tame_from_port.py` tests pass with a fake keyboard and the real receiver: direction keys for each side, nearest box choice, Q tap timing, no duplicate key presses, key release on stale/empty/disabled packets, configurable spam key, and a full receiver-to-controller packet.
+- `TameWorker` tests pass with a fake keyboard and the real receiver: normal start, target tracking, stale-target key release, stop and key release, port-in-use error, stop during countdown, and keyboard setup error.
+- `tame_ui.py` compiles with `py_compile`. `run_tame.bat` has CRLF line endings.
 
 ## Not verified yet
 
+- The tkinter window was not opened or viewed because the Linux VM has no tkinter or display. Check the layout, buttons, labels, and error boxes on Windows.
+- `run_tame.bat` was not run on Windows. Check that `.venv-tame` is created, `pynput` installs, and the UI opens.
 - `tame_from_port.py` was not tested with real key presses on Windows or in live Taming.io. Check that the browser stays focused, that `pynput` sends keys to the game, and that Q does what you expect. Use `--spam-key` if the game binding is different.
 - The userscript was not tested on live Taming.io. Check that boxes appear on a real reindeer, and that Enable WebGL is off.
 - The local port send was not tested from real Tampermonkey on live Taming.io. Check that the Tampermonkey connection prompt is allowed and the badge shows `port 8765: OK` while `reindeer_receiver.py` runs.
