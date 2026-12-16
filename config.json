@@ -1,10 +1,14 @@
 {
   "_readme": [
-    "Units: ROI size, contour area, brown pad, brown pixel count are measured on the downscaled frame (capture pixels x scale).",
+    "Units: ROI size, contour area, brown pad, brown pixel count, fill/contact/top fur ratios, confirm_radius_px and ignore_rects are measured on the downscaled work frame (capture pixels x scale).",
     "Units: tame_range_px, axis_deadzone_px, stationary_radius_px are measured in original capture pixels, before downscale.",
     "capture.region is relative to capture.monitor (1 = primary). Set width and height to 0 to capture the full monitor.",
     "For accurate steering, set capture.region to the game canvas so the capture center is the screen center.",
+    "detection.confirm_frames is how many frames in a row a candidate must hold still before the bot locks on. Raise it if random red things still trigger the bot.",
+    "detection.ignore_rects is a list of work-frame rectangles like {\"x\": 0, \"y\": 0, \"width\": 80, \"height\": 80} where red is ignored (for HUD or fixed UI). Empty list = no masked areas.",
     "tame.click_x and tame.click_y are absolute desktop pixels. null, null clicks at the current mouse position.",
+    "overlay.enabled draws a topmost click-through overlay over the captured game area (Windows only). overlay.show_roi also draws the tracking ROI box.",
+    "detection.min_fill_ratio and detection.min_red_solidity reject thin, hollow or irregular red shapes. Lower them, or lower confirm_frames, if the real reindeer nose is missed.",
     "Use run_bot.bat --debug for a live preview with HSV sliders."
   ],
   "capture": {
@@ -25,9 +29,16 @@
     "max_contour_area": 260,
     "min_aspect_ratio": 0.65,
     "max_aspect_ratio": 1.55,
-    "brown_pad_px": 6,
-    "min_brown_pixels": 8,
-    "min_brown_ratio": 0.12,
+    "min_fill_ratio": 0.45,
+    "min_red_solidity": 0.65,
+    "brown_pad_px": 8,
+    "min_brown_pixels": 16,
+    "min_brown_ratio": 0.2,
+    "min_fur_contact_ratio": 0.2,
+    "min_top_fur_ratio": 0.12,
+    "confirm_frames": 3,
+    "confirm_radius_px": 12.0,
+    "ignore_rects": [],
     "hsv": {
       "red_h_low_1": 0,
       "red_h_high_1": 10,
@@ -80,6 +91,10 @@
   },
   "recover": {
     "pause_seconds": 0.35
+  },
+  "overlay": {
+    "enabled": true,
+    "show_roi": false
   },
   "start_delay_seconds": 3.0
 }

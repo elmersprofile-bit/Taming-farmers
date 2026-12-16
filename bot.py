@@ -81,9 +81,16 @@ class DetectionConfig:
     max_contour_area: float
     min_aspect_ratio: float
     max_aspect_ratio: float
+    min_fill_ratio: float
+    min_red_solidity: float
     brown_pad_px: int
     min_brown_pixels: int
     min_brown_ratio: float
+    min_fur_contact_ratio: float
+    min_top_fur_ratio: float
+    confirm_frames: int
+    confirm_radius_px: float
+    ignore_rects: tuple[tuple[int, int, int, int], ...]
 
 
 @dataclass(frozen=True)
@@ -139,6 +146,12 @@ class RecoverConfig:
 
 
 @dataclass(frozen=True)
+class OverlayConfig:
+    enabled: bool
+    show_roi: bool
+
+
+@dataclass(frozen=True)
 class Config:
     capture: CaptureConfig
     detection: DetectionConfig
@@ -148,6 +161,7 @@ class Config:
     verify: VerifyConfig
     tame: TameConfig
     recover: RecoverConfig
+    overlay: OverlayConfig
     start_delay_seconds: float
 
 
@@ -165,9 +179,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_contour_area": 260,
         "min_aspect_ratio": 0.65,
         "max_aspect_ratio": 1.55,
-        "brown_pad_px": 6,
-        "min_brown_pixels": 8,
-        "min_brown_ratio": 0.12,
+        "min_fill_ratio": 0.45,
+        "min_red_solidity": 0.65,
+        "brown_pad_px": 8,
+        "min_brown_pixels": 16,
+        "min_brown_ratio": 0.2,
+        "min_fur_contact_ratio": 0.2,
+        "min_top_fur_ratio": 0.12,
+        "confirm_frames": 3,
+        "confirm_radius_px": 12.0,
+        "ignore_rects": [],
         "hsv": {
             "red_h_low_1": 0,
             "red_h_high_1": 10,
@@ -214,6 +235,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "wait_max_seconds": 0.75,
     },
     "recover": {"pause_seconds": 0.35},
+    "overlay": {"enabled": True, "show_roi": False},
     "start_delay_seconds": 3.0,
 }
 
@@ -298,6 +320,14 @@ def _string(section: dict[str, Any], key: str, path: str) -> str:
     return value.strip()
 
 
+def _boolean(section: dict[str, Any], key: str, path: str) -> bool:
+    label = f"{path}.{key}"
+    value = section.get(key)
+    if not isinstance(value, bool):
+        raise ConfigError(f"Option '{label}' must be true or false.")
+    return value
+
+
 def _build_capture(sec: dict[str, Any]) -> CaptureConfig:
     template = DEFAULT_CONFIG["capture"]
     _check_unknown(sec, template, "capture")
@@ -351,6 +381,28 @@ def _build_hsv(sec: dict[str, Any], template: dict[str, Any]) -> HsvConfig:
     return hsv
 
 
+def _build_ignore_rects(sec: dict[str, Any]) -> tuple[tuple[int, int, int, int], ...]:
+    raw = sec.get("ignore_rects")
+    if not isinstance(raw, list):
+        raise ConfigError("Option 'detection.ignore_rects' must be a list of rectangles.")
+    rects: list[tuple[int, int, int, int]] = []
+    for index, item in enumerate(raw):
+        path = f"detection.ignore_rects[{index}]"
+        if not isinstance(item, dict):
+            raise ConfigError(f"Option '{path}' must be an object with x, y, width and height.")
+        _check_unknown(
+            item,
+            {"x": 0, "y": 0, "width": 0, "height": 0},
+            path,
+        )
+        x = _integer(item, "x", path, 0, 100000)
+        y = _integer(item, "y", path, 0, 100000)
+        width = _integer(item, "width", path, 1, 100000)
+        height = _integer(item, "height", path, 1, 100000)
+        rects.append((x, y, width, height))
+    return tuple(rects)
+
+
 def _build_detection(sec: dict[str, Any]) -> DetectionConfig:
     template = DEFAULT_CONFIG["detection"]
     _check_unknown(sec, template, "detection")
@@ -365,9 +417,16 @@ def _build_detection(sec: dict[str, Any]) -> DetectionConfig:
         max_contour_area=_number(sec, "max_contour_area", "detection", 0.1, 100000.0),
         min_aspect_ratio=_number(sec, "min_aspect_ratio", "detection", 0.01, 100.0),
         max_aspect_ratio=_number(sec, "max_aspect_ratio", "detection", 0.01, 100.0),
+        min_fill_ratio=_number(sec, "min_fill_ratio", "detection", 0.0, 1.0),
+        min_red_solidity=_number(sec, "min_red_solidity", "detection", 0.0, 1.0),
         brown_pad_px=_integer(sec, "brown_pad_px", "detection", 0, 100),
         min_brown_pixels=_integer(sec, "min_brown_pixels", "detection", 0, 100000),
         min_brown_ratio=_number(sec, "min_brown_ratio", "detection", 0.0, 1.0),
+        min_fur_contact_ratio=_number(sec, "min_fur_contact_ratio", "detection", 0.0, 1.0),
+        min_top_fur_ratio=_number(sec, "min_top_fur_ratio", "detection", 0.0, 1.0),
+        confirm_frames=_integer(sec, "confirm_frames", "detection", 1, 60),
+        confirm_radius_px=_number(sec, "confirm_radius_px", "detection", 0.0, 4096.0),
+        ignore_rects=_build_ignore_rects(sec),
     )
     if detection.min_contour_area > detection.max_contour_area:
         raise ConfigError("detection.min_contour_area must not be greater than max_contour_area.")
@@ -500,6 +559,15 @@ def _build_recover(sec: dict[str, Any]) -> RecoverConfig:
     return RecoverConfig(pause_seconds=_number(sec, "pause_seconds", "recover", 0.0, 10.0))
 
 
+def _build_overlay(sec: dict[str, Any]) -> OverlayConfig:
+    template = DEFAULT_CONFIG["overlay"]
+    _check_unknown(sec, template, "overlay")
+    return OverlayConfig(
+        enabled=_boolean(sec, "enabled", "overlay"),
+        show_roi=_boolean(sec, "show_roi", "overlay"),
+    )
+
+
 def _build_config(data: dict[str, Any]) -> Config:
     _check_unknown(data, DEFAULT_CONFIG, "")
     return Config(
@@ -511,6 +579,7 @@ def _build_config(data: dict[str, Any]) -> Config:
         verify=_build_verify(_object(data, "verify", "config")),
         tame=_build_tame(_object(data, "tame", "config")),
         recover=_build_recover(_object(data, "recover", "config")),
+        overlay=_build_overlay(_object(data, "overlay", "config")),
         start_delay_seconds=_number(data, "start_delay_seconds", "config", 0.0, 30.0),
     )
 
@@ -559,6 +628,25 @@ class DetectionResult:
     used_full_scan: bool = False
     missed_frames: int = 0
     roi_box: Optional[tuple[int, int, int, int]] = None
+    pending_target: Optional[Target] = None
+    pending_streak: int = 0
+    confirm_needed: int = 0
+
+
+def _scan_mode_label(result: DetectionResult, lost_after: int) -> str:
+    """Short lock/scan mode text shared by the debug preview and overlay."""
+    if result.lock_lost:
+        return "LOST -> FULL SCAN"
+    if result.used_roi:
+        if result.target is not None:
+            return "ROI LOCK"
+        return f"ROI MISS {result.missed_frames}/{lost_after}"
+    if result.used_full_scan:
+        if result.pending_target is not None:
+            needed = max(1, result.confirm_needed)
+            return f"CHECKING {result.pending_streak}/{needed}"
+        return "FULL SCAN"
+    return "-"
 
 
 class ReindeerDetector:
@@ -596,10 +684,11 @@ class ReindeerDetector:
     ) -> Optional[Target]:
         """Find the red nose that is nearest to reference_xy.
 
-        Red blobs must have a round/oval bounding box and a plausible area.
-        A red blob passes only when the padded box around its filled contour
-        contains enough brown fur pixels.  This rejects apples, berries and
-        wide red health bars.
+        Red blobs must have a compact round/oval bounding box and a plausible
+        area.  A red blob passes only when brown fur touches the nose border
+        and brown fur sits above the nose.  This rejects apples, berries,
+        red UI, and wide red health bars.  Rectangles in ignore_rects are
+        blanked before the search.
         """
         cfg = self._cfg
         roi = hsv[y0:y1, x0:x1]
@@ -611,6 +700,13 @@ class ReindeerDetector:
             cv2.inRange(roi, self._red1_lo, self._red1_hi),
             cv2.inRange(roi, self._red2_lo, self._red2_hi),
         )
+        for gx, gy, gw, gh in cfg.ignore_rects:
+            ix0 = max(0, gx - x0)
+            iy0 = max(0, gy - y0)
+            ix1 = min(roi_w, gx + gw - x0)
+            iy1 = min(roi_h, gy + gh - y0)
+            if ix1 > ix0 and iy1 > iy0:
+                red[iy0:iy1, ix0:ix1] = 0
         contours, _ = cv2.findContours(red, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             return None
@@ -626,6 +722,19 @@ class ReindeerDetector:
             aspect = bw / float(bh)
             if aspect < cfg.min_aspect_ratio or aspect > cfg.max_aspect_ratio:
                 continue
+            fill_ratio = area / float(bw * bh)
+            if fill_ratio < cfg.min_fill_ratio:
+                continue
+            # Reject hollow rings and thin outlines: measure the real red pixels
+            # inside the contour, not just the filled contour area.
+            local = np.zeros((bh, bw), dtype=np.uint8)
+            shifted = contour.copy()
+            shifted[:, :, 0] -= bx
+            shifted[:, :, 1] -= by
+            cv2.drawContours(local, [shifted], -1, 255, thickness=cv2.FILLED)
+            inside = int(cv2.countNonZero(cv2.bitwise_and(red[by : by + bh, bx : bx + bw], local)))
+            if inside / max(area, 1.0) < cfg.min_red_solidity:
+                continue
             plausible.append((contour, area, aspect, bx, by, bw, bh))
         if not plausible:
             return None
@@ -633,6 +742,7 @@ class ReindeerDetector:
         # Only build the brown mask after at least one red blob has a valid shape.
         brown = cv2.inRange(roi, self._brown_lo, self._brown_hi)
         pad = cfg.brown_pad_px
+        ring_kernel = np.ones((3, 3), dtype=np.uint8)
         best: Optional[Target] = None
         best_rank = float("inf")
 
@@ -665,6 +775,21 @@ class ReindeerDetector:
             if brown_ratio < cfg.min_brown_ratio:
                 continue
 
+            # Fur must touch the nose border (a red blob on bare ground fails).
+            ring = cv2.subtract(cv2.dilate(local_mask, ring_kernel), local_mask)
+            ring_pixels = int(cv2.countNonZero(ring))
+            if ring_pixels > 0:
+                contact = int(cv2.countNonZero(cv2.bitwise_and(brown_patch, ring)))
+                if contact / float(ring_pixels) < cfg.min_fur_contact_ratio:
+                    continue
+
+            # Fur must also sit above the nose, not only below it.
+            top_height = by - py0
+            if top_height > 0:
+                top_pixels = int(cv2.countNonZero(brown_patch[:top_height, :]))
+                if top_pixels / float(top_height * pw) < cfg.min_top_fur_ratio:
+                    continue
+
             cx = x0 + bx + bw * 0.5
             cy = y0 + by + bh * 0.5
             # Closest candidate wins, with a small bonus for stronger fur match.
@@ -685,23 +810,44 @@ class ReindeerDetector:
 
 
 class ReindeerTracker:
-    """Full scan first, then a 300x300 work-pixel ROI while locked."""
+    """Full scan first, then a 300x300 work-pixel ROI while locked.
 
-    def __init__(self, detector: ReindeerDetector, roi_size: int, lost_after: int):
+    A full-scan candidate must appear at nearly the same spot for
+    confirm_frames consecutive frames before the tracker locks onto it.
+    """
+
+    def __init__(
+        self,
+        detector: ReindeerDetector,
+        roi_size: int,
+        lost_after: int,
+        confirm_frames: int = 1,
+        confirm_radius: float = 0.0,
+    ):
         self.detector = detector
         self.roi_size = roi_size
         self.lost_after = lost_after
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.confirm_radius = float(confirm_radius)
         self.last_xy: Optional[tuple[float, float]] = None
         self.missed_frames = 0
+        self._pending_xy: Optional[tuple[float, float]] = None
+        self._pending_hits = 0
 
     def update_config(self, cfg: DetectionConfig) -> None:
         self.detector.update_config(cfg)
         self.roi_size = cfg.roi_size_px
         self.lost_after = cfg.lost_frames_before_full_scan
+        self.confirm_frames = max(1, int(cfg.confirm_frames))
+        self.confirm_radius = float(cfg.confirm_radius_px)
+        self._pending_xy = None
+        self._pending_hits = 0
 
     def reset(self) -> None:
         self.last_xy = None
         self.missed_frames = 0
+        self._pending_xy = None
+        self._pending_hits = 0
 
     def _roi_box(
         self, cx: float, cy: float, frame_w: int, frame_h: int
@@ -720,6 +866,26 @@ class ReindeerTracker:
         if y0 < 0:
             y0 = 0
         return x0, y0, min(frame_w, x0 + size), min(frame_h, y0 + size)
+
+    def _full_scan(
+        self, hsv: np.ndarray, frame_w: int, frame_h: int, center: tuple[float, float]
+    ) -> tuple[Optional[Target], Optional[Target], int]:
+        """Return (confirmed_target, pending_target, streak) for one full scan."""
+        target = self.detector.detect(hsv, 0, 0, frame_w, frame_h, center)
+        if target is None:
+            self._pending_xy = None
+            self._pending_hits = 0
+            return None, None, 0
+        if self._pending_xy is not None and math.hypot(
+            target.x - self._pending_xy[0], target.y - self._pending_xy[1]
+        ) <= self.confirm_radius:
+            self._pending_hits += 1
+        else:
+            self._pending_hits = 1
+        self._pending_xy = (target.x, target.y)
+        if self._pending_hits >= self.confirm_frames:
+            return target, None, self._pending_hits
+        return None, target, self._pending_hits
 
     def update(self, hsv: np.ndarray) -> DetectionResult:
         frame_h, frame_w = hsv.shape[:2]
@@ -747,9 +913,11 @@ class ReindeerTracker:
             missed = self.missed_frames
             self.last_xy = None
             self.missed_frames = 0
-            target = self.detector.detect(hsv, 0, 0, frame_w, frame_h, center)
+            target, pending, hits = self._full_scan(hsv, frame_w, frame_h, center)
             if target is not None:
                 self.last_xy = (target.x, target.y)
+                self._pending_xy = None
+                self._pending_hits = 0
             return DetectionResult(
                 target=target,
                 lock_lost=True,
@@ -757,17 +925,28 @@ class ReindeerTracker:
                 used_full_scan=True,
                 missed_frames=missed,
                 roi_box=None,
+                pending_target=pending,
+                pending_streak=hits,
+                confirm_needed=self.confirm_frames,
             )
 
-        target = self.detector.detect(hsv, 0, 0, frame_w, frame_h, center)
+        target, pending, hits = self._full_scan(hsv, frame_w, frame_h, center)
         if target is not None:
             self.last_xy = (target.x, target.y)
             self.missed_frames = 0
+            self._pending_xy = None
+            self._pending_hits = 0
             return DetectionResult(
                 target=target, lock_lost=False, used_roi=False, used_full_scan=True
             )
         return DetectionResult(
-            target=None, lock_lost=False, used_roi=False, used_full_scan=True
+            target=None,
+            lock_lost=False,
+            used_roi=False,
+            used_full_scan=True,
+            pending_target=pending,
+            pending_streak=hits,
+            confirm_needed=self.confirm_frames,
         )
 
 
@@ -1239,18 +1418,18 @@ class DebugPreview:
             cv2.rectangle(canvas, (tx0, ty0), (tx1, ty1), (0, 255, 0), 1)
             cv2.circle(canvas, (tx, ty), 3, (0, 0, 255), -1, cv2.LINE_AA)
 
-        if result.lock_lost:
-            mode = "LOST -> FULL SCAN"
-        elif result.used_roi:
-            if result.target is not None:
-                mode = "ROI LOCK"
-            else:
-                mode = f"ROI MISS {result.missed_frames}/{self._lost_after}"
-        elif result.used_full_scan:
-            mode = "FULL SCAN"
-        else:
-            mode = "-"
+        if result.target is None and result.pending_target is not None:
+            pending = result.pending_target
+            bx, by, bw, bh = pending.bbox
+            cv2.rectangle(
+                canvas,
+                (int(round(bx * sx)), int(round(by * sy))),
+                (int(round((bx + bw) * sx)) - 1, int(round((by + bh) * sy)) - 1),
+                (0, 255, 255),
+                1,
+            )
 
+        mode = _scan_mode_label(result, self._lost_after)
         header = f"{state} | {mode} | {self._fps:4.1f} fps"
         self._draw_text(canvas, header, (8, 20), (255, 255, 255), 0.55)
         if result.target is not None:
@@ -1260,6 +1439,13 @@ class DebugPreview:
                 f"brown={target.brown_ratio:.2f}  yellow=ROI green=nose"
             )
             self._draw_text(canvas, info, (8, 40), (0, 255, 0), 0.4)
+        elif result.pending_target is not None:
+            pending = result.pending_target
+            info = (
+                f"checking {result.pending_streak}/{max(1, result.confirm_needed)} "
+                f"area={pending.area:.0f} brown={pending.brown_ratio:.2f}"
+            )
+            self._draw_text(canvas, info, (8, 40), (0, 255, 255), 0.4)
 
         cv2.imshow(self.WINDOW_NAME, canvas)
         key = cv2.waitKey(1) & 0xFF
@@ -1285,6 +1471,243 @@ class DebugPreview:
     def close(self) -> None:
         self.closed = True
         self._destroy_window_quietly()
+
+
+# ---------------------------------------------------------------------------
+# Always-on game overlay (topmost, click-through on Windows)
+# ---------------------------------------------------------------------------
+
+
+class GameOverlay:
+    """Topmost transparent overlay drawn over the captured game area.
+
+    It uses tkinter, which is included with normal Windows Python installs.
+    On Windows the window is click-through and never takes focus.  It only
+    draws green, cyan, gray, white and black pixels, so the tracker never
+    mistakes its own drawing for a red nose or brown fur.
+    """
+
+    KEY_COLOR = "#010203"
+    COLOR_BOX = "#00ff00"
+    COLOR_PENDING = "#ffffff"
+    COLOR_LINE = "#00ffff"
+    COLOR_TEXT = "#ffffff"
+    COLOR_LABEL_BG = "#000000"
+    COLOR_ROI = "#808080"
+
+    def __init__(
+        self,
+        bounds: dict[str, int],
+        scale: float,
+        show_roi: bool = False,
+        lost_after: int = 8,
+    ):
+        if sys.platform != "win32":
+            raise RuntimeError("The in-game overlay is only supported on Windows.")
+        try:
+            import tkinter as tk
+        except Exception as exc:
+            raise RuntimeError(
+                "The game overlay needs tkinter, which this Python does not include. "
+                "Use the normal python.org Windows Python, or set overlay.enabled to false."
+            ) from exc
+
+        self._tk = tk
+        self._scale = float(scale)
+        self._lost_after = int(lost_after)
+        self._left = int(bounds["left"])
+        self._top = int(bounds["top"])
+        self._width = max(1, int(bounds["width"]))
+        self._height = max(1, int(bounds["height"]))
+        self._show_roi = show_roi
+        self.closed = False
+        self._signature: Any = None
+
+        try:
+            root = tk.Tk()
+        except Exception as exc:
+            raise RuntimeError(f"The game overlay window could not start: {exc}") from exc
+        self._root = root
+        try:
+            root.withdraw()
+            root.overrideredirect(True)
+            root.configure(bg=self.KEY_COLOR)
+            root.attributes("-topmost", True)
+            root.attributes("-transparentcolor", self.KEY_COLOR)
+            root.geometry(f"{self._width}x{self._height}+{self._left}+{self._top}")
+            canvas = tk.Canvas(
+                root,
+                width=self._width,
+                height=self._height,
+                bg=self.KEY_COLOR,
+                highlightthickness=0,
+                borderwidth=0,
+            )
+            canvas.pack(fill="both", expand=True)
+            self._canvas = canvas
+            root.update_idletasks()
+            self._make_click_through(root)
+            root.deiconify()
+            root.update_idletasks()
+            root.update()
+        except Exception as exc:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+            raise RuntimeError(f"The game overlay window could not start: {exc}") from exc
+
+    @staticmethod
+    def _make_click_through(root: Any) -> None:
+        """Let mouse clicks pass through the overlay on Windows."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.GetParent.restype = wintypes.HWND
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            inner = root.winfo_id()
+            hwnd = user32.GetParent(inner) or inner
+            gwlexstyle = -20
+            style = user32.GetWindowLongW(hwnd, gwlexstyle)
+            flags = 0x00080000 | 0x00000020 | 0x08000000 | 0x00000080
+            user32.SetWindowLongW(hwnd, gwlexstyle, style | flags)
+        except Exception:
+            pass
+
+    def _to_screen(self, wx: float, wy: float) -> tuple[int, int]:
+        return (
+            self._left + int(round(wx / self._scale)),
+            self._top + int(round(wy / self._scale)),
+        )
+
+    def show(
+        self,
+        result: Optional[DetectionResult],
+        state: str,
+        banner: Optional[str] = None,
+    ) -> None:
+        if self.closed:
+            return
+        signature = self._signature_for(result, state, banner)
+        if signature != self._signature:
+            self._signature = signature
+            try:
+                self._redraw(result, state, banner)
+            except Exception:
+                self.closed = True
+                return
+        try:
+            self._root.update()
+        except Exception:
+            self.closed = True
+
+    def _signature_for(
+        self,
+        result: Optional[DetectionResult],
+        state: str,
+        banner: Optional[str],
+    ) -> tuple[Any, ...]:
+        if result is None:
+            return (state, banner, None, None, None, None)
+        target = result.target
+        pending = result.pending_target
+        return (
+            state,
+            banner,
+            None if target is None else (target.bbox, round(target.x), round(target.y)),
+            None if pending is None else pending.bbox,
+            (
+                result.used_roi,
+                result.used_full_scan,
+                result.lock_lost,
+                result.missed_frames,
+                result.pending_streak,
+                result.confirm_needed,
+            ),
+            result.roi_box if self._show_roi else None,
+        )
+
+    def _redraw(
+        self,
+        result: Optional[DetectionResult],
+        state: str,
+        banner: Optional[str],
+    ) -> None:
+        canvas = self._canvas
+        canvas.delete("all")
+        cx = self._width // 2
+        cy = self._height // 2
+
+        if result is not None and self._show_roi and result.roi_box is not None:
+            x0, y0, x1, y1 = result.roi_box
+            sx0, sy0 = self._to_screen(x0, y0)
+            sx1, sy1 = self._to_screen(x1, y1)
+            canvas.create_rectangle(sx0, sy0, sx1, sy1, outline=self.COLOR_ROI)
+
+        # Center marker for the capture area.
+        canvas.create_line(cx - 9, cy, cx + 9, cy, fill=self.COLOR_LINE, width=1)
+        canvas.create_line(cx, cy - 9, cx, cy + 9, fill=self.COLOR_LINE, width=1)
+
+        if result is not None and result.target is not None:
+            target = result.target
+            bx, by, bw, bh = target.bbox
+            x0, y0 = self._to_screen(bx, by)
+            x1, y1 = self._to_screen(bx + bw, by + bh)
+            canvas.create_rectangle(
+                x0 - 2, y0 - 2, x1 + 2, y1 + 2, outline=self.COLOR_BOX, width=2
+            )
+            tx, ty = self._to_screen(target.x, target.y)
+            canvas.create_line(cx, cy, tx, ty, fill=self.COLOR_LINE, width=1)
+            canvas.create_oval(
+                tx - 5, ty - 5, tx + 5, ty + 5, outline=self.COLOR_BOX, width=2
+            )
+
+        if (
+            result is not None
+            and result.target is None
+            and result.pending_target is not None
+        ):
+            pending = result.pending_target
+            bx, by, bw, bh = pending.bbox
+            x0, y0 = self._to_screen(bx, by)
+            x1, y1 = self._to_screen(bx + bw, by + bh)
+            canvas.create_rectangle(
+                x0 - 2, y0 - 2, x1 + 2, y1 + 2, outline=self.COLOR_PENDING, width=1
+            )
+
+        if banner is not None:
+            label = banner
+        elif result is None:
+            label = f"{state} | F8 = STOP"
+        else:
+            label = f"{state} | {_scan_mode_label(result, self._lost_after)} | F8 = STOP"
+        canvas.create_rectangle(
+            4, 4, 14 + int(len(label) * 8.2), 26, fill=self.COLOR_LABEL_BG, outline=""
+        )
+        canvas.create_text(
+            10,
+            15,
+            anchor="w",
+            text=label,
+            fill=self.COLOR_TEXT,
+            font=("Consolas", 10, "bold"),
+        )
+
+    def close(self) -> None:
+        self.closed = True
+        root = getattr(self, "_root", None)
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+            self._root = None
 
 
 # ---------------------------------------------------------------------------
@@ -1526,7 +1949,11 @@ def _enable_windows_dpi_awareness() -> None:
             pass
 
 
-def _wait_start_delay(stop_event: threading.Event, seconds: float) -> bool:
+def _wait_start_delay(
+    stop_event: threading.Event,
+    seconds: float,
+    overlay: Optional[GameOverlay] = None,
+) -> bool:
     """Wait for the user to focus the game.  Returns False if stopped early."""
     if seconds <= 0.0:
         return not stop_event.is_set()
@@ -1543,6 +1970,12 @@ def _wait_start_delay(stop_event: threading.Event, seconds: float) -> bool:
                 "Input starts in %d second(s). Focus the Taming.io window. Press F8 to stop.",
                 count,
             )
+            if overlay is not None and not overlay.closed:
+                overlay.show(
+                    None,
+                    "STARTING",
+                    banner=f"STARTING IN {count}s | Focus Taming.io | F8 = STOP",
+                )
         stop_event.wait(min(0.05, max(0.0, remaining)))
     return False
 
@@ -1554,6 +1987,7 @@ def _run_loop(
     controller: InputController,
     stop_event: threading.Event,
     debug: Optional[DebugPreview],
+    overlay: Optional[GameOverlay] = None,
 ) -> str:
     """Run capture and control until stopped.  Returns a non-empty reason if the debug window closed."""
     period = 1.0 / config.capture.fps_cap
@@ -1585,6 +2019,11 @@ def _run_loop(
             if debug.closed:
                 return "debug window closed"
 
+        if overlay is not None:
+            overlay.show(result, bot.state.value)
+            if overlay.closed:
+                overlay = None
+
         controller.update(time.perf_counter())
 
         next_frame_at += period
@@ -1606,6 +2045,7 @@ def run_session(config_path: Path, debug_enabled: bool) -> int:
     controller: Optional[InputController] = None
     kill_switch: Optional[KillSwitch] = None
     debug: Optional[DebugPreview] = None
+    overlay: Optional[GameOverlay] = None
     stop_event = threading.Event()
 
     try:
@@ -1615,6 +2055,8 @@ def run_session(config_path: Path, debug_enabled: bool) -> int:
             detector,
             config.detection.roi_size_px,
             config.detection.lost_frames_before_full_scan,
+            config.detection.confirm_frames,
+            config.detection.confirm_radius_px,
         )
 
         LOG.info(
@@ -1648,12 +2090,27 @@ def run_session(config_path: Path, debug_enabled: bool) -> int:
         # Start the F8 listener before the countdown so it works at any time.
         kill_switch.start()
 
-        if not _wait_start_delay(stop_event, config.start_delay_seconds):
+        if config.overlay.enabled:
+            try:
+                overlay = GameOverlay(
+                    capture.bounds,
+                    config.capture.scale,
+                    config.overlay.show_roi,
+                    config.detection.lost_frames_before_full_scan,
+                )
+                LOG.info("Game overlay is on. Press F8 to stop.")
+            except RuntimeError as exc:
+                overlay = None
+                LOG.warning("Game overlay is off: %s", exc)
+
+        if not _wait_start_delay(stop_event, config.start_delay_seconds, overlay):
             LOG.info("Stopped: %s. No input was sent.", kill_switch.reason or "stop requested")
             return 0
 
         LOG.info("Watching for a wild reindeer. Press F8 to stop.")
-        loop_reason = _run_loop(config, capture, tracker, controller, stop_event, debug)
+        loop_reason = _run_loop(
+            config, capture, tracker, controller, stop_event, debug, overlay
+        )
 
         if loop_reason:
             LOG.info("Stopped: %s. All keys released.", loop_reason)
@@ -1670,6 +2127,8 @@ def run_session(config_path: Path, debug_enabled: bool) -> int:
             kill_switch.stop()
         if debug is not None:
             debug.close()
+        if overlay is not None:
+            overlay.close()
         if capture is not None:
             capture.close()
 
