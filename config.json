@@ -1,0 +1,85 @@
+{
+  "_readme": [
+    "Units: ROI size, contour area, brown pad, brown pixel count are measured on the downscaled frame (capture pixels x scale).",
+    "Units: tame_range_px, axis_deadzone_px, stationary_radius_px are measured in original capture pixels, before downscale.",
+    "capture.region is relative to capture.monitor (1 = primary). Set width and height to 0 to capture the full monitor.",
+    "For accurate steering, set capture.region to the game canvas so the capture center is the screen center.",
+    "tame.click_x and tame.click_y are absolute desktop pixels. null, null clicks at the current mouse position.",
+    "Use run_bot.bat --debug for a live preview with HSV sliders."
+  ],
+  "capture": {
+    "monitor": 1,
+    "region": {
+      "left": 0,
+      "top": 0,
+      "width": 0,
+      "height": 0
+    },
+    "scale": 0.5,
+    "fps_cap": 18
+  },
+  "detection": {
+    "roi_size_px": 300,
+    "lost_frames_before_full_scan": 8,
+    "min_contour_area": 6,
+    "max_contour_area": 260,
+    "min_aspect_ratio": 0.65,
+    "max_aspect_ratio": 1.55,
+    "brown_pad_px": 6,
+    "min_brown_pixels": 8,
+    "min_brown_ratio": 0.12,
+    "hsv": {
+      "red_h_low_1": 0,
+      "red_h_high_1": 10,
+      "red_s_min": 160,
+      "red_v_min": 140,
+      "red_h_low_2": 170,
+      "red_h_high_2": 180,
+      "brown_h_low": 8,
+      "brown_h_high": 22,
+      "brown_s_min": 80,
+      "brown_v_min": 50,
+      "brown_v_max": 255
+    }
+  },
+  "input": {
+    "keys": {
+      "up": "w",
+      "down": "s",
+      "left": "a",
+      "right": "d"
+    },
+    "tame": {
+      "type": "key",
+      "key": "e",
+      "mouse_button": "left",
+      "click_x": null,
+      "click_y": null
+    }
+  },
+  "patrol": {
+    "interval_min_seconds": 0.6,
+    "interval_max_seconds": 1.25,
+    "tap_min_seconds": 0.06,
+    "tap_max_seconds": 0.13,
+    "diagonal_chance": 0.25
+  },
+  "approach": {
+    "tame_range_px": 100.0,
+    "axis_deadzone_px": 12.0
+  },
+  "verify": {
+    "min_seconds": 1.5,
+    "max_seconds": 2.0,
+    "stationary_radius_px": 20.0
+  },
+  "tame": {
+    "press_seconds": 0.08,
+    "wait_min_seconds": 0.45,
+    "wait_max_seconds": 0.75
+  },
+  "recover": {
+    "pause_seconds": 0.35
+  },
+  "start_delay_seconds": 3.0
+}
