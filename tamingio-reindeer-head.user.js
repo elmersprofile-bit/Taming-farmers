@@ -2,21 +2,35 @@
 // @name         Taming.io Reindeer Head Boxes
 // @namespace    https://github.com/elmersprofile-bit/Taming-farmers
 // @version      0.1.0
-// @description  Draws a box around wild reindeer heads in Taming.io.
+// @description  Draws a box around wild reindeer heads in Taming.io and sends their positions to a local port.
 // @author       elmersprofile-bit
 // @match        https://taming.io/*
 // @match        https://*.taming.io/*
 // @run-at       document-start
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @connect      127.0.0.1
+// @connect      localhost
 // ==/UserScript==
 
 (function () {
     'use strict';
 
+    // With Tampermonkey grants the script runs in a sandbox, so hook the
+    // page's own canvas classes through unsafeWindow.
+    const pageWindow = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+
     // Reindeer head sprite URL: https://taming.io/img/h/0dc6bb1893e2f75ce84d1080.png
     // Add more hashes here if baby/adult/boss reindeer use other head images.
     const HEAD_HASHES = ['0dc6bb1893e2f75ce84d1080'];
     const HEAD_URL_RE = new RegExp('img/h/(?:' + HEAD_HASHES.join('|') + ')\\.png');
+
+    // Local port for Python: POST http://127.0.0.1:<LOCAL_PORT>/reindeer
+    // Change LOCAL_PORT here and pass the same port to reindeer_receiver.py.
+    const LOCAL_PORT = 8765;
+    const LOCAL_URL = 'http://127.0.0.1:' + LOCAL_PORT + '/reindeer';
+    const SEND_INTERVAL_MS = 100;
+    const SEND_HEARTBEAT_MS = 500;
 
     const BOX_MARGIN = 2;
     const BOX_TTL_MS = 150;
@@ -34,15 +48,16 @@
     let lastBadgeAt = 0;
     let lastBadgeText = '';
     let seenHeadDraws = 0;
+    let portStatus = 'waiting'; // 'waiting' | 'ok' | 'offline'
+    let lastSendAt = -1e9;
+    let lastSentAt = -1e9;
+    let lastStateKey = '';
 
     // ImageBitmaps created from the head image.
     const headBitmaps = new WeakSet();
-    // Canvases that were given a WebGL context (the hook does not work there).
-    const webglCanvases = new WeakSet();
 
     function isHeadImage(source) {
-        if (!source || typeof HTMLImageElement === 'undefined') return false;
-        if (!(source instanceof HTMLImageElement)) return false;
+        if (!source || source.tagName !== 'IMG') return false;
         const src = source.currentSrc || source.src || '';
         return HEAD_URL_RE.test(src);
     }
@@ -55,9 +70,9 @@
     // Canvas hooks
     // ---------------------------------------------------------------------
 
-    const origCreateImageBitmap = window.createImageBitmap;
+    const origCreateImageBitmap = pageWindow.createImageBitmap;
     if (typeof origCreateImageBitmap === 'function') {
-        window.createImageBitmap = function (source) {
+        pageWindow.createImageBitmap = function (source) {
             const result = origCreateImageBitmap.apply(this, arguments);
             try {
                 if (isHeadImage(source) && result && typeof result.then === 'function') {
@@ -72,12 +87,13 @@
         };
     }
 
-    const origGetContext = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function (type) {
+    const origGetContext = pageWindow.HTMLCanvasElement.prototype.getContext;
+    pageWindow.HTMLCanvasElement.prototype.getContext = function (type) {
         const ctx = origGetContext.apply(this, arguments);
         try {
-            if (ctx && typeof type === 'string' && type.toLowerCase().indexOf('webgl') !== -1) {
-                webglCanvases.add(this);
+            if (ctx && typeof type === 'string' && type.toLowerCase().indexOf('webgl') !== -1 && this.setAttribute) {
+                // An attribute is shared across Tampermonkey's sandbox and the page.
+                this.setAttribute('data-trh-webgl', '1');
             }
         } catch (err) {
             // Ignore.
@@ -91,7 +107,7 @@
         if (!source || !isHeadSource(source)) return;
 
         const canvas = ctx.canvas;
-        if (!canvas || canvas === overlayCanvas || !canvas.isConnected) return;
+        if (!canvas || canvas.id === 'trh-overlay-canvas' || !canvas.isConnected) return;
 
         const rect = canvas.getBoundingClientRect();
         if (rect.width < MIN_CANVAS_SIZE || rect.height < MIN_CANVAS_SIZE) return;
@@ -164,8 +180,8 @@
         seenHeadDraws++;
     }
 
-    const origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
-    CanvasRenderingContext2D.prototype.drawImage = function () {
+    const origDrawImage = pageWindow.CanvasRenderingContext2D.prototype.drawImage;
+    pageWindow.CanvasRenderingContext2D.prototype.drawImage = function () {
         try {
             recordBox(this, arguments);
         } catch (err) {
@@ -248,6 +264,9 @@
             }
         }
         lastBadgeAt = 0;
+        lastSendAt = -1e9;
+        lastSentAt = -1e9;
+        lastStateKey = '';
     }
 
     function mergeLive(box, now) {
@@ -274,11 +293,87 @@
         const canvases = document.querySelectorAll('canvas');
         for (let i = 0; i < canvases.length; i++) {
             const c = canvases[i];
-            if (!webglCanvases.has(c)) continue;
+            if (!c.hasAttribute('data-trh-webgl')) continue;
             const r = c.getBoundingClientRect();
             if (r.width >= 200 && r.height >= 200) return true;
         }
         return false;
+    }
+
+    // ---------------------------------------------------------------------
+    // Send positions to the local Python port
+    // ---------------------------------------------------------------------
+
+    function round2(value) {
+        return Math.round(value * 100) / 100;
+    }
+
+    function buildPayload() {
+        const boxes = [];
+        for (let i = 0; i < live.length; i++) {
+            const b = live[i];
+            boxes.push({
+                x: round2(b.x),
+                y: round2(b.y),
+                w: round2(b.w),
+                h: round2(b.h),
+                cx: round2(b.x + b.w / 2),
+                cy: round2(b.y + b.h / 2)
+            });
+        }
+        return {
+            type: 'reindeer',
+            time: Date.now(),
+            viewport: { width: window.innerWidth, height: window.innerHeight },
+            screen: {
+                x: typeof window.screenX === 'number' ? window.screenX : 0,
+                y: typeof window.screenY === 'number' ? window.screenY : 0,
+                dpr: window.devicePixelRatio || 1
+            },
+            enabled: enabled,
+            count: boxes.length,
+            boxes: boxes
+        };
+    }
+
+    function sendState(force) {
+        if (typeof GM_xmlhttpRequest !== 'function') return;
+        const now = performance.now();
+        if (!force && now - lastSendAt < SEND_INTERVAL_MS) return;
+
+        const payload = buildPayload();
+        const stateKey = JSON.stringify({
+            enabled: payload.enabled,
+            viewport: payload.viewport,
+            screen: payload.screen,
+            boxes: payload.boxes
+        });
+        // Send changes at once, and resend the same data only as a slow heartbeat.
+        if (!force && stateKey === lastStateKey && now - lastSentAt < SEND_HEARTBEAT_MS) return;
+
+        lastSendAt = now;
+        lastSentAt = now;
+        lastStateKey = stateKey;
+        try {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: LOCAL_URL,
+                headers: { 'Content-Type': 'application/json' },
+                data: JSON.stringify(payload),
+                timeout: 1000,
+                onload: function (res) {
+                    portStatus = (res && res.status >= 200 && res.status < 300) ? 'ok' : 'offline';
+                },
+                onerror: function () {
+                    portStatus = 'offline';
+                },
+                ontimeout: function () {
+                    portStatus = 'offline';
+                }
+            });
+        } catch (err) {
+            portStatus = 'offline';
+        }
     }
 
     function updateBadge(now) {
@@ -291,6 +386,9 @@
             if (live.length === 0 && hasVisibleWebglCanvas()) {
                 text += ' | WebGL is ON: turn it off in Taming.io graphics settings';
             }
+        }
+        if (typeof GM_xmlhttpRequest === 'function') {
+            text += ' | port ' + LOCAL_PORT + ': ' + (portStatus === 'ok' ? 'OK' : (portStatus === 'offline' ? 'OFFLINE' : '...'));
         }
         if (text !== lastBadgeText) {
             lastBadgeText = text;
@@ -337,6 +435,7 @@
                 overlayCtx.clearRect(0, 0, overlayW, overlayH);
             }
             updateBadge(now);
+            sendState(false);
             return;
         }
 
@@ -353,6 +452,7 @@
             drawBox(overlayCtx, live[i]);
         }
         updateBadge(now);
+        sendState(false);
     }
 
     // Toggle with F2. Use capture so the game does not receive the key.

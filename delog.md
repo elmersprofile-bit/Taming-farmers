@@ -13,7 +13,8 @@ The Python bot uses only OpenCV, NumPy, mss, and pynput. It does not use neural 
 
 | File | Purpose |
 | --- | --- |
-| `tamingio-reindeer-head.user.js` | Tampermonkey userscript. Draws boxes over reindeer heads in the browser. F2 or a click on the badge turns boxes on or off. |
+| `tamingio-reindeer-head.user.js` | Tampermonkey userscript. Draws boxes over reindeer heads in the browser and sends head positions to a local port. F2 or a click on the badge turns boxes on or off. |
+| `reindeer_receiver.py` | Small local HTTP server on `127.0.0.1:8765`. Receives and stores the newest reindeer position JSON for Python scripts. |
 | `bot.py` | Python bot: capture, detection, tracker, state machine, input control, F8 stop key, debug preview, game overlay. |
 | `config.json` | User settings: capture area, FPS, colors, movement keys, tame key, timing, overlay. |
 | `run_bot.bat` | One-click Windows launcher. It creates a local `.venv`, installs packages, starts `bot.py`, and pauses on errors. |
@@ -33,6 +34,56 @@ The Python bot uses only OpenCV, NumPy, mss, and pynput. It does not use neural 
 The badge shows how many heads are found. If it says `WebGL is ON`, turn off Enable WebGL in Taming.io so the userscript can see the canvas draws.
 
 If baby, adult, or boss reindeer use other head images, add their image hashes to `HEAD_HASHES` at the top of the script.
+
+## Sending positions to Python (local port)
+
+The userscript sends JSON to `http://127.0.0.1:8765/reindeer` with Tampermonkey's `GM_xmlhttpRequest`. This avoids browser cross-origin and local-network blocks. The script declares `@connect 127.0.0.1` and `@connect localhost` in its header. If Tampermonkey asks to allow the connection, choose allow.
+
+1. Run the receiver:
+   ```
+   python reindeer_receiver.py
+   ```
+   Use `--port` to pick another port. Then set the same `LOCAL_PORT` at the top of the userscript.
+2. Open Taming.io with the userscript on. The badge shows `port 8765: OK` when the receiver answers, or `OFFLINE` when it does not.
+3. The receiver prints a short line when it gets data. Check the newest packet with `http://127.0.0.1:8765/reindeer`.
+
+The userscript sends on change (up to 10 times per second) and sends the same state again every 0.5 s. It also sends an empty list when boxes are off or no reindeer is found.
+
+Packet example:
+```json
+{
+  "type": "reindeer",
+  "time": 1234567890,
+  "viewport": {"width": 1000, "height": 700},
+  "screen": {"x": 0, "y": 0, "dpr": 1},
+  "enabled": true,
+  "count": 1,
+  "boxes": [
+    {"x": 316.5, "y": 107.5, "w": 107, "h": 105, "cx": 370, "cy": 160}
+  ]
+}
+```
+
+Box values are CSS pixels in the browser page viewport. `cx` and `cy` are the box center. `x`, `y` are the top-left corner. `screen.x` and `screen.y` are the browser window position, and `dpr` is the device pixel ratio.
+
+Use it from a later Python script in the same process:
+```python
+import reindeer_receiver
+
+reindeer_receiver.start_in_thread(8765)
+# ... later in your loop ...
+packet = reindeer_receiver.latest()
+if packet["boxes"]:
+    target = packet["boxes"][0]  # use target["cx"], target["cy"]
+```
+
+Or run `reindeer_receiver.py` in one terminal and read it from another process:
+```python
+import json, urllib.request
+packet = json.load(urllib.request.urlopen("http://127.0.0.1:8765/reindeer"))
+```
+
+The receiver only listens on `127.0.0.1`, so other PCs on your network cannot connect to it.
 
 ## How to run the Python bot
 
@@ -136,6 +187,12 @@ The nearest valid target to the reference point wins, with a small bonus for mor
 - Added a badge with the found count, an F2 hotkey, click-to-toggle, and a warning if WebGL mode is on.
 - The script only draws boxes for now. It does not send keys or tame.
 
+### Local port for Python
+- Changed the userscript header to use `GM_xmlhttpRequest` and `@connect 127.0.0.1` / `@connect localhost`, and hooked the page canvas classes through `unsafeWindow`.
+- The userscript now POSTs a JSON packet to `http://127.0.0.1:8765/reindeer`. It sends on change (max 10 Hz) and as a 0.5 s heartbeat. The packet holds box positions and centers in viewport pixels, viewport size, browser window position, and the found count.
+- Added `port 8765: OK/OFFLINE` to the badge.
+- Added `reindeer_receiver.py` with `POST /reindeer`, `GET /reindeer`, `GET /health`, `start_in_thread()` and `latest()` for future Python scripts.
+
 ### Documentation
 - Added this `delog.md`.
 
@@ -147,10 +204,13 @@ The nearest valid target to the reference point wins, with a small bonus for mor
 - Measured on synthetic 960x540 frames in a Linux VM (not a low-end Windows PC): full scan about 1.56 ms, ROI scan about 0.37 ms, 100/100 hits.
 - Userscript syntax check (`node --check`) passes.
 - Userscript browser test passes on a fake canvas2d game page: it boxes two scaled, rotated/translated head draws at the correct screen positions, ignores a non-head image, and F2 and badge click toggle the boxes off and on.
+- Userscript port test passes with a fake `GM_xmlhttpRequest`: it posts JSON to `http://127.0.0.1:8765/reindeer` with the correct box centers, sends an empty list after F2 turns boxes off, and shows `OK` or `OFFLINE` in the badge.
+- Receiver test passes with a live local server: health check, POST, GET latest, invalid JSON and 404 responses, bad box skip, and data cleanup.
 
 ## Not verified yet
 
 - The userscript was not tested on live Taming.io. Check that boxes appear on a real reindeer, and that Enable WebGL is off.
+- The local port send was not tested from real Tampermonkey on live Taming.io. Check that the Tampermonkey connection prompt is allowed and the badge shows `port 8765: OK` while `reindeer_receiver.py` runs.
 - If no boxes appear on live Taming.io, the game may pre-render the head at a different URL or draw it through another route. Send the badge text and any console messages to fix it.
 - The Windows `.bat` file was not run on Windows.
 - The real `pynput` key hook and F8 key were not tested on Windows.
