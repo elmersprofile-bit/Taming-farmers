@@ -15,6 +15,7 @@ The Python bot uses only OpenCV, NumPy, mss, and pynput. It does not use neural 
 | --- | --- |
 | `tamingio-reindeer-head.user.js` | Tampermonkey userscript. Draws boxes over reindeer heads in the browser and sends head positions to a local port. F2 or a click on the badge turns boxes on or off. |
 | `reindeer_receiver.py` | Small local HTTP server on `127.0.0.1:8765`. Receives and stores the newest reindeer position JSON for Python scripts. |
+| `tame_from_port.py` | Python control script. Reads the newest reindeer position, walks toward it with WASD, and spams Q. F8 or Ctrl+C stops it. |
 | `bot.py` | Python bot: capture, detection, tracker, state machine, input control, F8 stop key, debug preview, game overlay. |
 | `config.json` | User settings: capture area, FPS, colors, movement keys, tame key, timing, overlay. |
 | `run_bot.bat` | One-click Windows launcher. It creates a local `.venv`, installs packages, starts `bot.py`, and pauses on errors. |
@@ -84,6 +85,33 @@ packet = json.load(urllib.request.urlopen("http://127.0.0.1:8765/reindeer"))
 ```
 
 The receiver only listens on `127.0.0.1`, so other PCs on your network cannot connect to it.
+
+## Auto-walk and Q spam script
+
+`tame_from_port.py` uses the positions from the local port to control Taming.io from outside the browser.
+
+1. Keep the Tampermonkey userscript on in Taming.io.
+2. Stop any separate `reindeer_receiver.py` window, because the control script starts its own receiver on port 8765.
+3. Run one of these in a terminal:
+   ```
+   python tame_from_port.py
+   ```
+   If you used `run_bot.bat` before, use the project environment:
+   ```
+   .venv\Scripts\python.exe tame_from_port.py
+   ```
+   If `pynput` is missing, run `pip install pynput`.
+4. During the 3-second countdown, click the Taming.io browser window so it has keyboard focus.
+5. When the userscript sends a reindeer box, the script holds the W/A/S/D keys that move the player toward the box. When the box is near the screen center, it stops moving. It taps Q every 0.12 s while the target is tracked.
+6. Press **F8** or Ctrl+C to stop. The script releases all keys when stopped, when no reindeer is found, when boxes are off, or when the packet is older than 1.5 s.
+
+The box center is compared with the center of the page viewport. Taming.io usually fills the window, so the player is at the center. Use these options to tune it:
+- `--deadzone 35`: pixels from center where an axis stops moving.
+- `--q-interval 0.12`: seconds between Q taps.
+- `--spam-key q`: key to spam. Change it if your in-game key is different.
+- `--delay 3`: seconds before sending keys.
+- `--stale 1.5`: ignore packets older than this many seconds.
+- `--port 8765`: must match `LOCAL_PORT` in the userscript.
 
 ## How to run the Python bot
 
@@ -193,6 +221,12 @@ The nearest valid target to the reference point wins, with a small bonus for mor
 - Added `port 8765: OK/OFFLINE` to the badge.
 - Added `reindeer_receiver.py` with `POST /reindeer`, `GET /reindeer`, `GET /health`, `start_in_thread()` and `latest()` for future Python scripts.
 
+### Auto-walk and Q spam script
+- Added `tame_from_port.py`. It starts the receiver in the same process and reads the newest packet.
+- Picks the reindeer box nearest the viewport center, holds W/A/S/D toward it, stops an axis inside the deadzone, and taps Q at a steady rate while the target is fresh.
+- Releases all keys on lost or stale targets, disabled boxes, F8, Ctrl+C, or errors.
+- Starts with a countdown to focus the browser, and prints short status lines when the chosen keys change.
+
 ### Documentation
 - Added this `delog.md`.
 
@@ -206,9 +240,11 @@ The nearest valid target to the reference point wins, with a small bonus for mor
 - Userscript browser test passes on a fake canvas2d game page: it boxes two scaled, rotated/translated head draws at the correct screen positions, ignores a non-head image, and F2 and badge click toggle the boxes off and on.
 - Userscript port test passes with a fake `GM_xmlhttpRequest`: it posts JSON to `http://127.0.0.1:8765/reindeer` with the correct box centers, sends an empty list after F2 turns boxes off, and shows `OK` or `OFFLINE` in the badge.
 - Receiver test passes with a live local server: health check, POST, GET latest, invalid JSON and 404 responses, bad box skip, and data cleanup.
+- `tame_from_port.py` tests pass with a fake keyboard and the real receiver: direction keys for each side, nearest box choice, Q tap timing, no duplicate key presses, key release on stale/empty/disabled packets, configurable spam key, and a full receiver-to-controller packet.
 
 ## Not verified yet
 
+- `tame_from_port.py` was not tested with real key presses on Windows or in live Taming.io. Check that the browser stays focused, that `pynput` sends keys to the game, and that Q does what you expect. Use `--spam-key` if the game binding is different.
 - The userscript was not tested on live Taming.io. Check that boxes appear on a real reindeer, and that Enable WebGL is off.
 - The local port send was not tested from real Tampermonkey on live Taming.io. Check that the Tampermonkey connection prompt is allowed and the badge shows `port 8765: OK` while `reindeer_receiver.py` runs.
 - If no boxes appear on live Taming.io, the game may pre-render the head at a different URL or draw it through another route. Send the badge text and any console messages to fix it.
