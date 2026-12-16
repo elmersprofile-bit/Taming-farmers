@@ -13,10 +13,11 @@ The Python bot uses only OpenCV, NumPy, mss, and pynput. It does not use neural 
 
 | File | Purpose |
 | --- | --- |
-| `tamingio-reindeer-head.user.js` | Tampermonkey userscript. Draws boxes over reindeer heads in the browser and sends head positions to a local port. F2 or a click on the badge turns boxes on or off. |
-| `reindeer_receiver.py` | Small local HTTP server on `127.0.0.1:8765`. Receives and stores the newest reindeer position JSON for Python scripts. |
-| `tame_from_port.py` | Python control script and `TameWorker` background loop. Reads the newest reindeer position, walks toward it with WASD, and spams Q. F8 or Ctrl+C stops it. |
-| `tame_ui.py` | Tkinter control window for the helper: Start/Stop, live status, port status, and settings. |
+| `tamingio-reindeer-head.user.js` | Tampermonkey userscript (v0.2.0). Draws boxes over all draws of reindeer head images, sends positions plus canvas rect and diagnostics to a local port, and lists seen `img/h/` image hashes. F2 or a click on the badge turns boxes on or off. |
+| `reindeer_receiver.py` | Small local HTTP server on `127.0.0.1:8765`. Checks the `X-Reindeer-Token` header, allows CORS only for `https://taming.io`, and stores the newest packet including canvas rect, version, and diagnostics. |
+| `tame_from_port.py` | Python control script with `TameController`, `FocusGuard`, `TameWorker`, and `ReplayWorker`. Walks toward a smoothed/led target, sidesteps when stuck, waits for the reindeer to stay still before Q, pauses when Taming.io is not active, can patrol, can record and replay packets, and releases all keys on stop. F8 or Ctrl+C stops it. |
+| `tame_ui.py` | Tkinter control window: Start, Stop, Replay, Close, live status, diagnostics, all settings, checkboxes for focus guard/patrol/record, mini-map, and event log. |
+| `README.md` | One-page setup and usage guide with userscript install link, features, UI guide, packet example, and troubleshooting. |
 | `run_tame.bat` | Windows launcher for `tame_ui.py`. Creates `.venv-tame`, installs `pynput`, and opens the UI. |
 | `requirements-tame.txt` | Packages for the UI launcher (`pynput` only). |
 | `bot.py` | Python bot: capture, detection, tracker, state machine, input control, F8 stop key, debug preview, game overlay. |
@@ -24,24 +25,28 @@ The Python bot uses only OpenCV, NumPy, mss, and pynput. It does not use neural 
 | `run_bot.bat` | One-click Windows launcher. It creates a local `.venv`, installs packages, starts `bot.py`, and pauses on errors. |
 | `requirements.txt` | Packages for normal runs (`opencv-python-headless`). |
 | `requirements-debug.txt` | Packages for `--debug` runs (`opencv-python` with window support). |
-| `.gitignore` | Ignores `.venv/`, `.venv-debug/`, and Python cache files. |
+| `.gitignore` | Ignores `.venv/`, `.venv-debug/`, `.venv-tame/`, Python cache files, and `reindeer_log*.jsonl` recordings. |
 | `delog.md` | This project log. |
 
 ## How to install the userscript
 
 1. Install the Tampermonkey browser extension.
-2. Open the Tampermonkey dashboard, choose **Create a new script**, and paste the contents of `tamingio-reindeer-head.user.js`. Save it.
+2. Install `tamingio-reindeer-head.user.js` v0.2.0. Either open this one-click link after the branch is merged into `main`:
+
+   https://raw.githubusercontent.com/elmersprofile-bit/Taming-farmers/main/tamingio-reindeer-head.user.js
+
+   Or open the Tampermonkey dashboard, choose **Create a new script**, paste the contents of `tamingio-reindeer-head.user.js`, and save it.
 3. Open https://taming.io and start a game. Use the normal canvas renderer: turn **Enable WebGL** off in the game graphics settings.
-4. When a reindeer is on screen, a green box and the word `REINDEER` appear around its head.
+4. When a reindeer is on screen, a green box and the word `REINDEER` appear around its head. Every draw of the head image is boxed.
 5. Press **F2** or click the badge at the top left to toggle the boxes.
 
-The badge shows how many heads are found. If it says `WebGL is ON`, turn off Enable WebGL in Taming.io so the userscript can see the canvas draws.
+The badge shows how many heads are found and the local port state (`OK`, `BAD TOKEN`, `OFFLINE`). If it says `WebGL is ON`, turn off Enable WebGL in Taming.io so the userscript can see the canvas draws.
 
-If baby, adult, or boss reindeer use other head images, add their image hashes to `HEAD_HASHES` at the top of the script.
+If baby, adult, boss, or skin reindeer use other head images, run the helper and look at the event log in the UI. It lists seen `img/h/` hashes such as `Seen image <hash> (width x height, draws)`. Copy the correct hash into `HEAD_HASHES` at the top of the script, then save it in Tampermonkey.
 
 ## Sending positions to Python (local port)
 
-The userscript sends JSON to `http://127.0.0.1:8765/reindeer` with Tampermonkey's `GM_xmlhttpRequest`. This avoids browser cross-origin and local-network blocks. The script declares `@connect 127.0.0.1` and `@connect localhost` in its header. If Tampermonkey asks to allow the connection, choose allow.
+The userscript sends JSON to `http://127.0.0.1:8765/reindeer` with Tampermonkey's `GM_xmlhttpRequest`. This avoids browser cross-origin and local-network blocks. The script declares `@connect 127.0.0.1` and `@connect localhost` in its header. If Tampermonkey asks to allow the connection, choose allow. The POST includes the header `X-Reindeer-Token: tamingio-reindeer-helper-v2`. The receiver rejects requests without this exact token (HTTP 403), accepts bodies up to 128 KiB, and sends CORS headers only for `Origin: https://taming.io`.
 
 1. Run the receiver:
    ```
@@ -57,18 +62,27 @@ Packet example:
 ```json
 {
   "type": "reindeer",
+  "script_version": "0.2.0",
   "time": 1234567890,
   "viewport": {"width": 1000, "height": 700},
   "screen": {"x": 0, "y": 0, "dpr": 1},
+  "canvas": {"left": 0, "top": 0, "width": 1000, "height": 700},
   "enabled": true,
   "count": 1,
   "boxes": [
     {"x": 316.5, "y": 107.5, "w": 107, "h": 105, "cx": 370, "cy": 160}
-  ]
+  ],
+  "diagnostics": {
+    "head_total_draws": 120,
+    "head_draws_per_sec": 60,
+    "head_src": "https://taming.io/img/h/0dc6bb1893e2f75ce84d1080.png",
+    "webgl": false,
+    "seen_images": [{"hash": "0dc6bb1893e2f75ce84d1080", "width": 352, "height": 319, "draws": 120}]
+  }
 }
 ```
 
-Box values are CSS pixels in the browser page viewport. `cx` and `cy` are the box center. `x`, `y` are the top-left corner. `screen.x` and `screen.y` are the browser window position, and `dpr` is the device pixel ratio.
+Box values are CSS pixels in the browser page viewport. `cx` and `cy` are the box center. `x`, `y` are the top-left corner. `screen.x` and `screen.y` are the browser window position, and `dpr` is the device pixel ratio. `canvas` is the game canvas rectangle in viewport CSS pixels. `diagnostics` holds head draw counts and rate, WebGL status, and the top 25 seen `img/h/` images with hash, size, and draw count.
 
 Use it from a later Python script in the same process:
 ```python
@@ -93,13 +107,15 @@ The receiver only listens on `127.0.0.1`, so other PCs on your network cannot co
 
 Double-click `run_tame.bat` on Windows. The first run creates `.venv-tame` and installs `pynput`. Then the **Taming.io Reindeer Helper** window opens.
 
-1. Keep the Tampermonkey userscript on in Taming.io and boxes ON (F2).
-2. Check the settings in the window: Port `8765`, Start delay `3`, Q interval `0.12`, Deadzone `35`, Q key `q`.
-3. Press **Start**. During the countdown, click the Taming.io browser window so it receives the keys.
-4. The window shows `Tracking reindeer` with the box count, last update age, and held keys. It shows `Searching for a reindeer...` when no fresh target is found.
-5. Press **Stop (F8)** in the window or **F8** on the keyboard to stop. All keys are released. **Close** exits the window and stops the helper.
+1. Keep the Tampermonkey userscript v0.2.0 on in Taming.io and boxes ON (F2).
+2. Check the settings in the window. Defaults: Port `8765`, Start delay `3`, Q interval `0.12`, Deadzone `35`, Tame radius `70`, Still time `1.5`, Still radius `12`, Stuck time `2.5`, Sidestep hold `0.30`, Smooth samples `3`, Lead time `0.05`, Spam key `q`, Center offset X,Y `0,0`, Patrol after `8`, Patrol tap `0.45`.
+3. Checkboxes: pause when Taming.io is not the active window (on by default), patrol when no reindeer is found (off by default), record packets to `reindeer_log.jsonl` (off by default).
+4. Press **Start**. During the countdown, click the Taming.io browser window so it receives the keys.
+5. The window shows status (`Tracking reindeer`, `Patrolling`, `Paused`, or `Searching for a reindeer...`), box count, packet age, held keys, local port state, and diagnostics (userscript version, packet age, head draws per second, total head draws, WebGL warning, top seen `img/h/` hashes). A mini-map shows the viewport, player center cross, and reindeer boxes. The event log shows status changes, seen image hashes, warnings, and a userscript version mismatch warning.
+6. **Replay...** loads a saved `.jsonl` log and runs it through the same controller with fake keys only (no real keys). The status shows replay progress and simulated Q taps.
+7. Press **Stop (F8)** in the window or **F8** on the keyboard to stop. All keys are released. **Close** exits the window and stops the helper.
 
-The window also shows the local port state: `listening on 127.0.0.1` while running, or `not running` when stopped. If the port is busy or `pynput` is missing, a message box shows the error. The UI starts its own receiver, so do not run `reindeer_receiver.py` or `tame_from_port.py` at the same time.
+If the port is busy or `pynput` is missing, a message box shows the error. The UI starts its own receiver, so do not run `reindeer_receiver.py` or `tame_from_port.py` at the same time. The helper pauses and releases keys whenever the active window title does not contain "Taming". If the foreground title cannot be read, the focus check fails open.
 
 ## Auto-walk and Q spam script
 
@@ -117,16 +133,24 @@ The window also shows the local port state: `listening on 127.0.0.1` while runni
    ```
    If `pynput` is missing, run `pip install pynput`.
 4. During the 3-second countdown, click the Taming.io browser window so it has keyboard focus.
-5. When the userscript sends a reindeer box, the script holds the W/A/S/D keys that move the player toward the box. When the box is near the screen center, it stops moving. It taps Q every 0.12 s while the target is tracked.
-6. Press **F8** or Ctrl+C to stop. The script releases all keys when stopped, when no reindeer is found, when boxes are off, or when the packet is older than 1.5 s.
+5. When the userscript sends a reindeer box, the script holds the W/A/S/D keys that move the player toward the smoothed and led target. When the box is inside `tame_radius`, it stops moving and waits until the reindeer stays within `still_radius` for `still_seconds`, then taps Q every `q_interval`. If walking keys are held but the distance does not improve for `stuck_seconds`, it adds a short sideways key for `sidestep` seconds.
+6. The player center is the center of the `canvas` rectangle plus the center offset, with the page viewport center as fallback. Use the offset if the player is not at the exact canvas center.
+7. With `--patrol`, an empty fresh packet starts a square W/A/S/D patrol after `--patrol-after` seconds, changing direction every `--patrol-tap` seconds. Patrol is off by default and stops the moment a reindeer appears. It does not run on stale or boxes-off packets.
+8. The script pauses and releases keys when the active window title does not contain "Taming" on Windows. Use `--no-focus-check` to disable that check. On non-Windows systems the focus check fails open.
+9. Use `--record reindeer_log.jsonl` to save received packets, or check the box in the UI. The UI Replay button reads that log and sends no real keys.
+10. Press **F8** or Ctrl+C to stop. The script releases all keys when stopped, when no reindeer is found, when boxes are off, when paused, or when the packet is older than 1.5 s.
 
-The box center is compared with the center of the page viewport. Taming.io usually fills the window, so the player is at the center. Use these options to tune it:
+Use these options to tune it (the UI exposes the same values):
 - `--deadzone 35`: pixels from center where an axis stops moving.
-- `--q-interval 0.12`: seconds between Q taps.
-- `--spam-key q`: key to spam. Change it if your in-game key is different.
-- `--delay 3`: seconds before sending keys.
-- `--stale 1.5`: ignore packets older than this many seconds.
-- `--port 8765`: must match `LOCAL_PORT` in the userscript.
+- `--tame-radius 70`, `--still-time 1.5`, `--still-radius 12`: reach and stationary wait before Q.
+- `--q-interval 0.12`: seconds between Q taps. `--spam-key q`: key to spam.
+- `--stuck-time 2.5`, `--sidestep 0.30`: stuck detection and sidestep hold.
+- `--smooth-samples 3`, `--lead 0.05`: target smoothing and prediction.
+- `--center-offset-x 0`, `--center-offset-y 0`: player center offset in pixels.
+- `--patrol`, `--patrol-after 8`, `--patrol-tap 0.45`: optional patrol when no reindeer is found.
+- `--no-focus-check`: send keys even when the active window title does not contain "Taming".
+- `--delay 3`: seconds before sending keys. `--stale 1.5`: ignore older packets. `--port 8765`: must match `LOCAL_PORT` in the userscript.
+- `--record PATH`: save packets as JSON lines for replay.
 
 ## How to run the Python bot
 
@@ -247,10 +271,26 @@ The nearest valid target to the reference point wins, with a small bonus for mor
 - Added `tame_ui.py`: a tkinter window with Start, Stop, Close, live status, port state, and editable port, delay, Q interval, deadzone, and Q key fields.
 - Added `run_tame.bat`, `requirements-tame.txt`, and `.venv-tame/` to `.gitignore`. The launcher creates a small local environment with `pynput` and opens the UI.
 
+### Userscript and helper v0.2.0
+- Upgraded the userscript to `0.2.0`: adds `script_version`, top-level `canvas` rect, diagnostics (`head_total_draws`, `head_draws_per_sec`, `head_src`, `webgl`, and up to 25 seen `img/h/` images with hash, width, height, and draws), the `X-Reindeer-Token` header, ImageBitmap source tracking for hash discovery, largest-canvas selection for the canvas rect, and a `BAD TOKEN` badge state.
+- Upgraded `reindeer_receiver.py` to protocol v2: requires `X-Reindeer-Token` on POST (403 otherwise), allows CORS only for `https://taming.io`, limits bodies to 128 KiB, and stores/cleans the new fields.
+- Rewrote `tame_from_port.py` with `FocusGuard` (Windows foreground title must contain "Taming"; fails open elsewhere), canvas center plus offset, smoothing with a far-jump reset and optional lead, stationary wait before Q, stuck detection and sideways sidestep, optional patrol, packet recording (`reindeer_log.jsonl`), `DryRunKeyboard`, `ReplayWorker`, and new CLI flags.
+- Rewrote `tame_ui.py`: all new settings, focus/patrol/record checkboxes, Start/Stop/Replay/Close buttons, status and diagnostics labels, WebGL warning, userscript version mismatch warning, seen hash logging, mini-map canvas, and selectable event log.
+- Added `README.md` with setup steps and the raw userscript install link. Updated `.gitignore` to ignore `reindeer_log*.jsonl`.
+
 ### Documentation
 - Added this `delog.md`.
 
 ## Checks done
+
+- Latest v0.2.0 checks in the Linux VM: `node --check tamingio-reindeer-head.user.js`; `python3 -m py_compile tame_from_port.py tame_ui.py reindeer_receiver.py`.
+- Receiver tests pass: health, missing/bad token 403, valid token POST/GET, new fields cleaned, 400 on bad/empty/non-object JSON, 404, CORS preflight allowed only for `https://taming.io`, and no CORS header for other origins.
+- Controller tests pass with a fake keyboard: walking and no Q while far, wait-until-still then Q timing, reset of still timer on small movement, focus pause and resume, canvas rect center plus offset, smoothing with lead and far-jump reset, stuck sidestep for horizontal and vertical targets, progress resetting the stuck timer, patrol timing and stop on target/stale/off packets, and key release on stale/off/no packet.
+- Worker/replay/CLI tests pass: receiver-to-worker tracking, recording `reindeer_log.jsonl`, focus pause, stop releasing keys, replay finishing and counting simulated Q taps, replay failure on empty/missing log, replay stop, port conflict error, keyboard setup error, countdown stop freeing the port, and new CLI flags/defaults.
+- Userscript browser test passes on a fake canvas2d page with a mocked `GM_xmlhttpRequest`: boxes at scaled/translated positions, top-level canvas rect, version `0.2.0`, token header, head draw total/rate, seen image hashes, WebGL warning, F2 toggle, `OK` and `BAD TOKEN` badge states, and no page errors.
+- `tame_ui.py` logic test passes with a stub tkinter module: window construction, setting validation, worker/replay argument passing, status/diagnostics/version warning/seen-image log lines, WebGL warning, mini-map drawing calls, event log trimming, Stop/error/replay flows, and close stopping the worker. `run_tame.bat` keeps CRLF line endings.
+
+### Earlier checks
 
 - `python -m py_compile bot.py` passes.
 - `config.json` parses and matches the program defaults.
@@ -266,11 +306,14 @@ The nearest valid target to the reference point wins, with a small bonus for mor
 
 ## Not verified yet
 
-- The tkinter window was not opened or viewed because the Linux VM has no tkinter or display. Check the layout, buttons, labels, and error boxes on Windows.
+- The tkinter window was not opened or viewed because the Linux VM has no tkinter or display. Check the layout, buttons, labels, checkboxes, mini-map, and error boxes on Windows.
 - `run_tame.bat` was not run on Windows. Check that `.venv-tame` is created, `pynput` installs, and the UI opens.
-- `tame_from_port.py` was not tested with real key presses on Windows or in live Taming.io. Check that the browser stays focused, that `pynput` sends keys to the game, and that Q does what you expect. Use `--spam-key` if the game binding is different.
-- The userscript was not tested on live Taming.io. Check that boxes appear on a real reindeer, and that Enable WebGL is off.
-- The local port send was not tested from real Tampermonkey on live Taming.io. Check that the Tampermonkey connection prompt is allowed and the badge shows `port 8765: OK` while `reindeer_receiver.py` runs.
+- `tame_from_port.py` was not tested with real key presses on Windows or in live Taming.io. Check that WASD/Q reach the game, that the focus pause works with your browser window title, and that the still/sidestep/patrol behavior feels right in play. Use `--spam-key` if the game binding is different.
+- The Windows foreground focus guard (`GetForegroundWindow` / `GetWindowTextW`) was not run on Windows; only an injectable fake probe was tested.
+- The userscript v0.2.0 was not tested on live Taming.io or in real Tampermonkey. Check that boxes appear on real reindeer, that the badge shows `port 8765: OK`, and that Enable WebGL is off.
+- The seen image hash list was tested only on a fake canvas page. If a reindeer skin is not boxed, copy its hash from the UI log into `HEAD_HASHES`.
+- Real recordings and replay timing were tested only with generated packets, not a long live session.
+- `GET /reindeer` and `/health` are still open to any page that can reach the local port; only POST requires the token, and CORS headers are restricted to `https://taming.io`.
 - If no boxes appear on live Taming.io, the game may pre-render the head at a different URL or draw it through another route. Send the badge text and any console messages to fix it.
 - The Windows `.bat` file was not run on Windows.
 - The real `pynput` key hook and F8 key were not tested on Windows.

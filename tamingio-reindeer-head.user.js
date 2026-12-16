@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Taming.io Reindeer Head Boxes
 // @namespace    https://github.com/elmersprofile-bit/Taming-farmers
-// @version      0.1.0
-// @description  Draws a box around wild reindeer heads in Taming.io and sends their positions to a local port.
+// @version      0.2.0
+// @description  Draws a box around wild reindeer heads in Taming.io and sends positions and diagnostics to a local port.
 // @author       elmersprofile-bit
 // @match        https://taming.io/*
 // @match        https://*.taming.io/*
@@ -16,21 +16,27 @@
 (function () {
     'use strict';
 
+    const SCRIPT_VERSION = '0.2.0';
+    const PROTOCOL_TOKEN = 'tamingio-reindeer-helper-v2';
+
     // With Tampermonkey grants the script runs in a sandbox, so hook the
     // page's own canvas classes through unsafeWindow.
     const pageWindow = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
 
     // Reindeer head sprite URL: https://taming.io/img/h/0dc6bb1893e2f75ce84d1080.png
-    // Add more hashes here if baby/adult/boss reindeer use other head images.
+    // Add more hashes here if baby/adult/boss reindeer or pet skins use other
+    // head images. Use the seen image list in the Python UI to find hashes.
     const HEAD_HASHES = ['0dc6bb1893e2f75ce84d1080'];
     const HEAD_URL_RE = new RegExp('img/h/(?:' + HEAD_HASHES.join('|') + ')\\.png');
+    const IMG_HASH_RE = /img\/h\/([A-Za-z0-9_-]+)\.png/;
 
     // Local port for Python: POST http://127.0.0.1:<LOCAL_PORT>/reindeer
-    // Change LOCAL_PORT here and pass the same port to reindeer_receiver.py.
+    // Change LOCAL_PORT here and pass the same port to the Python helper.
     const LOCAL_PORT = 8765;
     const LOCAL_URL = 'http://127.0.0.1:' + LOCAL_PORT + '/reindeer';
     const SEND_INTERVAL_MS = 100;
     const SEND_HEARTBEAT_MS = 500;
+    const MAX_SEEN_IMAGES = 100;
 
     const BOX_MARGIN = 2;
     const BOX_TTL_MS = 150;
@@ -48,13 +54,24 @@
     let lastBadgeAt = 0;
     let lastBadgeText = '';
     let seenHeadDraws = 0;
-    let portStatus = 'waiting'; // 'waiting' | 'ok' | 'offline'
+    let lastHeadSrc = '';
+    let lastHeadCanvas = null;
+    let gameCanvasRect = null;
+    let lastPayloadAt = 0;
+    let lastHeadDrawsAt = 0;
+    let headDrawsPerSec = 0;
+    let portStatus = 'waiting'; // 'waiting' | 'ok' | 'offline' | 'forbidden'
     let lastSendAt = -1e9;
     let lastSentAt = -1e9;
     let lastStateKey = '';
 
     // ImageBitmaps created from the head image.
     const headBitmaps = new WeakSet();
+    // Original image URL for ImageBitmaps, so hash discovery also works when
+    // the game pre-decodes sprites with createImageBitmap.
+    const bitmapSrcs = new WeakMap();
+    // Images from img/h/ drawn on the main canvas, for hash discovery.
+    const seenImages = new Map();
 
     function isHeadImage(source) {
         if (!source || source.tagName !== 'IMG') return false;
@@ -75,9 +92,15 @@
         pageWindow.createImageBitmap = function (source) {
             const result = origCreateImageBitmap.apply(this, arguments);
             try {
-                if (isHeadImage(source) && result && typeof result.then === 'function') {
+                if (result && typeof result.then === 'function') {
+                    const sourceSrc = (source && (source.currentSrc || source.src)) || '';
                     result.then(function (bitmap) {
-                        headBitmaps.add(bitmap);
+                        if (isHeadImage(source)) {
+                            headBitmaps.add(bitmap);
+                        }
+                        if (sourceSrc) {
+                            bitmapSrcs.set(bitmap, sourceSrc);
+                        }
                     }, function () {});
                 }
             } catch (err) {
@@ -101,17 +124,47 @@
         return ctx;
     };
 
-    function recordBox(ctx, args) {
+    function round2(value) {
+        return Math.round(value * 100) / 100;
+    }
+
+    function noteSeenImage(src, source) {
+        const match = IMG_HASH_RE.exec(src);
+        if (!match) return;
+        const hash = match[1];
+        let info = seenImages.get(hash);
+        if (!info) {
+            if (seenImages.size >= MAX_SEEN_IMAGES) return;
+            info = {
+                hash: hash,
+                width: source.naturalWidth || source.width || 0,
+                height: source.naturalHeight || source.height || 0,
+                draws: 0
+            };
+            seenImages.set(hash, info);
+        }
+        info.draws++;
+        if (!info.width) info.width = source.naturalWidth || source.width || 0;
+        if (!info.height) info.height = source.naturalHeight || source.height || 0;
+    }
+
+    function describedSeenImages() {
+        const list = [];
+        seenImages.forEach(function (info) {
+            list.push({
+                hash: info.hash,
+                width: info.width,
+                height: info.height,
+                draws: info.draws
+            });
+        });
+        list.sort(function (a, b) { return b.draws - a.draws; });
+        return list.slice(0, 25);
+    }
+
+    function recordBox(ctx, canvas, rect, args, source) {
         if (!enabled) return;
-        const source = args[0];
         if (!source || !isHeadSource(source)) return;
-
-        const canvas = ctx.canvas;
-        if (!canvas || canvas.id === 'trh-overlay-canvas' || !canvas.isConnected) return;
-
-        const rect = canvas.getBoundingClientRect();
-        if (rect.width < MIN_CANVAS_SIZE || rect.height < MIN_CANVAS_SIZE) return;
-        if (!canvas.width || !canvas.height) return;
 
         let dx, dy, dw, dh;
         if (args.length === 3) {
@@ -176,14 +229,59 @@
         // Skip boxes that are fully off screen.
         if (maxX < 0 || maxY < 0 || minX > window.innerWidth || minY > window.innerHeight) return;
 
+        if (isHeadImage(source)) {
+            lastHeadSrc = source.currentSrc || source.src || '';
+        } else if (headBitmaps.has(source)) {
+            lastHeadSrc = bitmapSrcs.get(source) || lastHeadSrc;
+        }
         pending.push(box);
         seenHeadDraws++;
+    }
+
+    function observeDraw(ctx, args) {
+        const canvas = ctx.canvas;
+        if (!canvas || canvas.id === 'trh-overlay-canvas' || !canvas.isConnected) return;
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width < MIN_CANVAS_SIZE || rect.height < MIN_CANVAS_SIZE) return;
+        if (!canvas.width || !canvas.height) return;
+
+        // Prefer the largest visible canvas as the game canvas, so a small
+        // HUD canvas drawn after the game canvas does not move the center.
+        const area = rect.width * rect.height;
+        let oldArea = 0;
+        if (lastHeadCanvas && lastHeadCanvas.isConnected) {
+            const oldRect = lastHeadCanvas.getBoundingClientRect();
+            oldArea = oldRect.width * oldRect.height;
+        }
+        if (!lastHeadCanvas || !lastHeadCanvas.isConnected || area >= oldArea) {
+            lastHeadCanvas = canvas;
+            gameCanvasRect = {
+                left: round2(rect.left),
+                top: round2(rect.top),
+                width: round2(rect.width),
+                height: round2(rect.height)
+            };
+        }
+
+        const source = args[0];
+        if (!source) return;
+        let src = '';
+        if (source.tagName === 'IMG') {
+            src = source.currentSrc || source.src || '';
+        } else if (typeof source.src === 'string') {
+            src = source.src;
+        } else if (bitmapSrcs.has(source)) {
+            src = bitmapSrcs.get(source) || '';
+        }
+        if (src) noteSeenImage(src, source);
+
+        recordBox(ctx, canvas, rect, args, source);
     }
 
     const origDrawImage = pageWindow.CanvasRenderingContext2D.prototype.drawImage;
     pageWindow.CanvasRenderingContext2D.prototype.drawImage = function () {
         try {
-            recordBox(this, arguments);
+            observeDraw(this, arguments);
         } catch (err) {
             // Never let the helper break the game.
         }
@@ -232,7 +330,7 @@
             'cursor:pointer', 'user-select:none', 'pointer-events:auto',
             'white-space:nowrap', 'box-shadow:0 1px 4px rgba(0,0,0,0.5)'
         ].join(';');
-        label.title = 'Click or press F2 to toggle reindeer head boxes';
+        label.title = 'Click or press F2 to toggle reindeer head boxes (v' + SCRIPT_VERSION + ')';
         label.textContent = 'Reindeer boxes: ON [F2]';
 
         const stop = function (event) { event.stopPropagation(); };
@@ -300,13 +398,24 @@
         return false;
     }
 
-    // ---------------------------------------------------------------------
-    // Send positions to the local Python port
-    // ---------------------------------------------------------------------
-
-    function round2(value) {
-        return Math.round(value * 100) / 100;
+    function currentCanvasRect() {
+        if (lastHeadCanvas && lastHeadCanvas.isConnected) {
+            const r = lastHeadCanvas.getBoundingClientRect();
+            if (r.width >= MIN_CANVAS_SIZE && r.height >= MIN_CANVAS_SIZE) {
+                return {
+                    left: round2(r.left),
+                    top: round2(r.top),
+                    width: round2(r.width),
+                    height: round2(r.height)
+                };
+            }
+        }
+        return gameCanvasRect;
     }
+
+    // ---------------------------------------------------------------------
+    // Send positions and diagnostics to the local Python port
+    // ---------------------------------------------------------------------
 
     function buildPayload() {
         const boxes = [];
@@ -321,8 +430,24 @@
                 cy: round2(b.y + b.h / 2)
             });
         }
+
+        const now = performance.now();
+        if (lastPayloadAt > 0) {
+            const dt = (now - lastPayloadAt) / 1000;
+            if (dt > 0.001) {
+                headDrawsPerSec = Math.round(((seenHeadDraws - lastHeadDrawsAt) / dt) * 10) / 10;
+                lastHeadDrawsAt = seenHeadDraws;
+                lastPayloadAt = now;
+            }
+        } else {
+            lastPayloadAt = now;
+            lastHeadDrawsAt = seenHeadDraws;
+        }
+
+        const canvas = currentCanvasRect();
         return {
             type: 'reindeer',
+            script_version: SCRIPT_VERSION,
             time: Date.now(),
             viewport: { width: window.innerWidth, height: window.innerHeight },
             screen: {
@@ -330,9 +455,17 @@
                 y: typeof window.screenY === 'number' ? window.screenY : 0,
                 dpr: window.devicePixelRatio || 1
             },
+            canvas: canvas,
             enabled: enabled,
             count: boxes.length,
-            boxes: boxes
+            boxes: boxes,
+            diagnostics: {
+                head_total_draws: seenHeadDraws,
+                head_draws_per_sec: headDrawsPerSec,
+                head_src: lastHeadSrc,
+                webgl: hasVisibleWebglCanvas(),
+                seen_images: describedSeenImages()
+            }
         };
     }
 
@@ -346,7 +479,9 @@
             enabled: payload.enabled,
             viewport: payload.viewport,
             screen: payload.screen,
-            boxes: payload.boxes
+            canvas: payload.canvas,
+            boxes: payload.boxes,
+            diagnostics: payload.diagnostics
         });
         // Send changes at once, and resend the same data only as a slow heartbeat.
         if (!force && stateKey === lastStateKey && now - lastSentAt < SEND_HEARTBEAT_MS) return;
@@ -358,11 +493,20 @@
             GM_xmlhttpRequest({
                 method: 'POST',
                 url: LOCAL_URL,
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Reindeer-Token': PROTOCOL_TOKEN
+                },
                 data: JSON.stringify(payload),
                 timeout: 1000,
                 onload: function (res) {
-                    portStatus = (res && res.status >= 200 && res.status < 300) ? 'ok' : 'offline';
+                    if (res && res.status >= 200 && res.status < 300) {
+                        portStatus = 'ok';
+                    } else if (res && res.status === 403) {
+                        portStatus = 'forbidden';
+                    } else {
+                        portStatus = 'offline';
+                    }
                 },
                 onerror: function () {
                     portStatus = 'offline';
@@ -388,7 +532,11 @@
             }
         }
         if (typeof GM_xmlhttpRequest === 'function') {
-            text += ' | port ' + LOCAL_PORT + ': ' + (portStatus === 'ok' ? 'OK' : (portStatus === 'offline' ? 'OFFLINE' : '...'));
+            text += ' | port ' + LOCAL_PORT + ': ' + (
+                portStatus === 'ok' ? 'OK' :
+                portStatus === 'forbidden' ? 'BAD TOKEN' :
+                portStatus === 'offline' ? 'OFFLINE' : '...'
+            );
         }
         if (text !== lastBadgeText) {
             lastBadgeText = text;

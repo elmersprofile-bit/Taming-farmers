@@ -9,6 +9,9 @@ It listens on http://127.0.0.1:8765 (only this PC can connect):
     GET  /reindeer   returns the newest stored JSON
     GET  /health     returns {"ok": true}
 
+POST requests must send the header X-Reindeer-Token with the shared token.
+Responses only allow the https://taming.io origin for browser CORS.
+
 To use it from a later Python script in the same process:
     import reindeer_receiver
     reindeer_receiver.start_in_thread(8765)
@@ -17,12 +20,9 @@ To use it from a later Python script in the same process:
     if packet["boxes"]:
         target = packet["boxes"][0]   # x, y, w, h, cx, cy in viewport pixels
 
-Or run this file in one terminal and read the data from another process:
-    urllib.request.urlopen("http://127.0.0.1:8765/reindeer").read()
-
-Coordinates are CSS pixels relative to the browser page viewport. The game
-canvas is inside that viewport. Use the "viewport", "screen" and "time"
-fields together with the boxes if the Python side needs screen positions.
+Coordinates are CSS pixels relative to the browser page viewport. The packet
+also includes script_version, canvas bounds, and diagnostics (head draw
+counts, WebGL state, seen img/h/ image hashes).
 """
 
 from __future__ import annotations
@@ -37,17 +37,22 @@ from typing import Any
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
-MAX_BODY_BYTES = 64 * 1024
+MAX_BODY_BYTES = 128 * 1024
 BOX_KEYS = ("x", "y", "w", "h", "cx", "cy")
+PROTOCOL_TOKEN = "tamingio-reindeer-helper-v2"
+ALLOWED_ORIGIN = "https://taming.io"
 
 _lock = threading.Lock()
 _latest: dict[str, Any] = {
     "type": "reindeer",
+    "script_version": "",
     "time": 0,
     "received": 0,
     "enabled": False,
     "viewport": {},
     "screen": {},
+    "canvas": None,
+    "diagnostics": {},
     "count": 0,
     "boxes": [],
 }
@@ -75,16 +80,65 @@ def _clean_boxes(raw_boxes: Any) -> list[dict[str, float]]:
     return boxes
 
 
+def _clean_dict(raw: Any) -> dict[str, Any]:
+    return raw if isinstance(raw, dict) else {}
+
+
+def _clean_seen_images(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw[:50]:
+        if not isinstance(item, dict):
+            continue
+        hash_value = item.get("hash")
+        if not isinstance(hash_value, str) or not hash_value:
+            continue
+        try:
+            result.append(
+                {
+                    "hash": hash_value[:64],
+                    "width": int(item.get("width") or 0),
+                    "height": int(item.get("height") or 0),
+                    "draws": int(item.get("draws") or 0),
+                }
+            )
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _clean_diagnostics(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    diagnostics: dict[str, Any] = {
+        "webgl": bool(raw.get("webgl", False)),
+        "seen_images": _clean_seen_images(raw.get("seen_images")),
+    }
+    for key in ("head_total_draws", "head_draws_per_sec"):
+        try:
+            diagnostics[key] = float(raw.get(key) or 0.0)
+        except (TypeError, ValueError):
+            diagnostics[key] = 0.0
+    head_src = raw.get("head_src")
+    diagnostics["head_src"] = head_src if isinstance(head_src, str) else ""
+    return diagnostics
+
+
 def _store(data: dict[str, Any]) -> dict[str, Any]:
     global _latest
     boxes = _clean_boxes(data.get("boxes"))
+    script_version = data.get("script_version")
     packet = {
         "type": "reindeer",
+        "script_version": script_version if isinstance(script_version, str) else "",
         "time": data.get("time", int(time.time() * 1000)),
         "received": int(time.time() * 1000),
         "enabled": bool(data.get("enabled", True)),
-        "viewport": data.get("viewport") if isinstance(data.get("viewport"), dict) else {},
-        "screen": data.get("screen") if isinstance(data.get("screen"), dict) else {},
+        "viewport": _clean_dict(data.get("viewport")),
+        "screen": _clean_dict(data.get("screen")),
+        "canvas": _clean_dict(data.get("canvas")) or None,
+        "diagnostics": _clean_diagnostics(data.get("diagnostics")),
         "count": len(boxes),
         "boxes": boxes,
     }
@@ -116,26 +170,41 @@ def _print_update(packet: dict[str, Any]) -> None:
 
 
 class ReindeerHandler(BaseHTTPRequestHandler):
-    server_version = "ReindeerReceiver/1.0"
+    server_version = "ReindeerReceiver/2.0"
+
+    def _cors_origin(self) -> str | None:
+        origin = self.headers.get("Origin")
+        if origin == ALLOWED_ORIGIN:
+            return ALLOWED_ORIGIN
+        return None
+
+    def _send_cors_headers(self) -> None:
+        origin = self._cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Reindeer-Token")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
 
     def _send_json(self, status: int, data: dict[str, Any]) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        origin = self._cors_origin()
+        if origin is None:
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self._send_cors_headers()
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
@@ -151,6 +220,10 @@ class ReindeerHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path != "/reindeer":
             self._send_json(404, {"error": "not found"})
+            return
+        token = self.headers.get("X-Reindeer-Token")
+        if token != PROTOCOL_TOKEN:
+            self._send_json(403, {"error": "bad token"})
             return
         try:
             length = int(self.headers.get("Content-Length") or "0")

@@ -3,3 +3,5 @@
 .venv-tame/
 __pycache__/
 *.py[cod]
+reindeer_log.jsonl
+reindeer_log*.jsonl
